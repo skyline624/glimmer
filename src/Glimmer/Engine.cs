@@ -270,24 +270,33 @@ public sealed unsafe class Engine : IDisposable
         if (tokens.Length < 8) for (int i = 0; i < tokens.Length; i++) One(i); else Parallel.For(0, tokens.Length, One);
     }
 
-    readonly Dictionary<(int, int), (nint Graph, int Uses)> graphs = [];
+    const int MaxGraphs = 24;
+    readonly Dictionary<int, (nint Graph, int Uses, long Last)> graphs = [];
+    long turn;
 
-    /// <summary>Tous les noyaux d'une passe. Leurs paramètres ne dépendent que du nombre de jetons et de sorties : une forme
-    /// répétée est enregistrée comme graphe, ce qui supprime l'attente entre noyaux et le coût CPU des lancements.</summary>
+    /// <summary>Les couches ne dépendent que du nombre de jetons : une taille répétée est enregistrée comme graphe, ce qui
+    /// supprime l'attente entre noyaux et le coût CPU des lancements. Chaque graphe occupe de la mémoire sur la carte,
+    /// leur nombre est donc limité.</summary>
     void Run(int n, int logits)
     {
-        if (Gpu.Profile != null || Override != null) { Enqueue(n, logits); return; }
-        var (graph, uses) = graphs.GetValueOrDefault((n, logits));
-        if (graph == 0 && ++uses >= 3)
+        if (Gpu.Profile != null || Override != null) { Body(n); Head(n, logits); return; }
+        var (graph, uses, _) = graphs.GetValueOrDefault(n);
+        if (graph == 0 && ++uses >= 4)
         {
-            if (graphs.Count >= 256) { foreach (var g in graphs.Values) if (g.Graph != 0) Gpu.FreeGraph(g.Graph); graphs.Clear(); }
-            graph = Gpu.Capture(() => Enqueue(n, logits));
+            if (graphs.Count(g => g.Value.Graph != 0) >= MaxGraphs)
+            {
+                int oldest = graphs.Where(g => g.Value.Graph != 0).MinBy(g => g.Value.Last).Key;
+                Gpu.FreeGraph(graphs[oldest].Graph);
+                graphs.Remove(oldest);
+            }
+            graph = Gpu.Capture(() => Body(n));
         }
-        graphs[(n, logits)] = (graph, uses);
-        if (graph != 0) Gpu.LaunchGraph(graph); else Enqueue(n, logits);
+        graphs[n] = (graph, uses, ++turn);
+        if (graph != 0) Gpu.LaunchGraph(graph); else Body(n);
+        Head(n, logits);
     }
 
-    void Enqueue(int n, int logits)
+    void Body(int n)
     {
         Next(n, 0, 0, layers[0].AttnNorm, identity);
         for (int i = 0; i < Layers; i++)
@@ -303,8 +312,13 @@ public sealed unsafe class Engine : IDisposable
             Gpu.Launch(swiglu, n * 3, y, x, xs, ratios, sums);
             Multiply(l.Down, n, Width);
             if (i + 1 < Layers) Next(n, n == 1 ? 1 : 3, l.FfnPost, layers[i + 1].AttnNorm, identity);
-            else if (logits > 0) Next(logits, n == 1 ? 1 : 3, l.FfnPost, outputNorm, select);
         }
+    }
+
+    void Head(int n, int logits)
+    {
+        if (logits == 0) return;
+        Next(logits, n == 1 ? 1 : 3, layers[^1].FfnPost, outputNorm, select);
         for (int first = 0; first < logits; first += LogitRows)
         {
             int count = Math.Min(LogitRows, logits - first);

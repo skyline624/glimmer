@@ -115,14 +115,16 @@ public sealed unsafe class Gpu
         return new(source.Name, f, source.Threads, registers);
     }
 
-    /// <summary>Enregistre une suite de lancements en un graphe, relancé ensuite par un seul appel.</summary>
+    /// <summary>Enregistre une suite de lancements en un graphe, relancé ensuite par un seul appel ; 0 si la mémoire manque.</summary>
     public nint Capture(Action enqueue)
     {
         Cuda.Check(Cuda.cuStreamBeginCapture_v2(stream, 1));
         nint graph;
         try { enqueue(); } finally { Cuda.Check(Cuda.cuStreamEndCapture(stream, out graph)); }
-        Cuda.Check(Cuda.cuGraphInstantiateWithFlags(out nint exec, graph, 0));
+        int status = Cuda.cuGraphInstantiateWithFlags(out nint exec, graph, 0);
         Cuda.Check(Cuda.cuGraphDestroy(graph));
+        if (status == 2) return 0;
+        Cuda.Check(status);
         return exec;
     }
     public void LaunchGraph(nint exec) => Cuda.Check(Cuda.cuGraphLaunch(exec, stream));

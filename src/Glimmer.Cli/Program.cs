@@ -17,6 +17,10 @@ switch (args.FirstOrDefault())
     case "serve":
         Server.Run(Load(), Option("--url", "http://127.0.0.1:8130"), Option("--name", "muse-glimmer"), int.Parse(Option("--mixed", "192")));
         return 0;
+    case "load":
+        foreach (int agents in Option("--agents", "1,8,32").Split(',').Select(int.Parse))
+            await global::Load.Run(Option("--url", "http://127.0.0.1:8130"), agents, int.Parse(Option("--turns", "3")), int.Parse(Option("--shared", "3000")), int.Parse(Option("--history", "5000")), int.Parse(Option("--added", "500")), int.Parse(Option("--output", "300")));
+        return 0;
     case "tokens": // compare le découpage de texte à celui de llama-server
         return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "/mnt/donnees/llama.cpp"));
     case "tune":
@@ -28,7 +32,7 @@ switch (args.FirstOrDefault())
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();
         Micro.Run(List("--tokens", "1,8,32,128,512"), List("--widths", "6656,19968,4096"), List("--warps", "4,8,16"), List("--tiles", "8,16,32,64"), List("--stacks", "1,2"), double.Parse(Option("--seconds", "2")));
         return 0;
-    default: Console.Error.WriteLine("Usage : glimmer serve|check|bench|tune|micro|peak|reference [--model F] [--reference F]"); return 2;
+    default: Console.Error.WriteLine("Usage : glimmer serve|load|check|bench|tune|micro|peak|reference [--model F] [--reference F]"); return 2;
 }
 
 Engine Load()
