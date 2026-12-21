@@ -58,12 +58,14 @@ public static class StateKernels
     }
 
     /// <summary>Fin d'un sous-bloc et début du suivant, un bloc par jeton :
-    /// h += y/rms(y, 1e-8)·post (si residual), puis z = h/rms(h, eps)·pre, quantifié.
-    /// Paramètres : h, y, post, pre, x, xs, sélection (u32 : jeton source de chaque sortie), pas de y (flottants).</summary>
-    public static KernelSource Norm(int width, bool residual, float eps)
+    /// h += y/rms(y, 1e-8)·post, puis z = h/rms(h, eps)·pre, quantifié.
+    /// Paramètres : h, y, post, pre, x, xs, sélection (u32 : jeton source de chaque sortie), pas de y (flottants).
+    /// y est la somme de `parts` tranches consécutives (voir ProductKernels) ; 0 : début du modèle, sans résidu.</summary>
+    public static KernelSource Norm(int width, int parts, float eps)
     {
         int groups = width / 256;
-        var a = new Asm($"norm_{width}_{(residual ? "res" : "first")}", 256);
+        bool residual = parts > 0;
+        var a = new Asm($"norm_{width}_{parts}", 256);
         string h = a.Ptr(), y = a.Ptr(), post = a.Ptr(), pre = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), select = a.Ptr(), stride = a.Int();
         a.Shared("partial", 32);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), index = a.Block(), t = a.Reg("u32");
@@ -82,11 +84,22 @@ public static class StateKernels
             a.Op($"ld.global.v4.f32 {Set(v)}, [{a.L("add.u64", p, o)}]");
             return v;
         }
+        string[] Y4(string o)
+        {
+            var v = V4(y, o);
+            for (int k = 1; k < parts; k++)
+            {
+                var t4 = a.Regs("f32", 4);
+                a.Op($"ld.global.v4.f32 {Set(t4)}, [{a.L("add.u64", y, o)}+{k * width * 4}]");
+                for (int i = 0; i < 4; i++) a.Op($"add.f32 {v[i]}, {v[i]}, {t4[i]}");
+            }
+            return v;
+        }
         string factor = "";
         if (residual)
         {
             y = a.L("add.u64", y, a.L("shl.b64", a.L("mul.wide.u32", t, stride), 2));
-            Each((_, o) => { foreach (var v in V4(y, o)) a.Op($"fma.rn.f32 {sum}, {v}, {v}, {sum}"); });
+            Each((_, o) => { foreach (var v in Y4(o)) a.Op($"fma.rn.f32 {sum}, {v}, {v}, {sum}"); });
             BlockSum(a, lane, warp, sum, "partial");
             factor = a.F("rsqrt.approx.f32", a.F("fma.rn.f32", sum, Hex(1.0 / width), Hex(1e-8)));
             a.Op($"mov.f32 {sum}, {Hex(0)}");
@@ -96,7 +109,7 @@ public static class StateKernels
             var v = V4(h, o);
             if (residual)
             {
-                var d = V4(y, o); var p = V4(post, o);
+                var d = Y4(o); var p = V4(post, o);
                 for (int i = 0; i < 4; i++) a.Op($"fma.rn.f32 {v[i]}, {a.F("mul.f32", d[i], factor)}, {p[i]}, {v[i]}");
                 a.Op($"st.global.v4.f32 [{a.L("add.u64", h, o)}], {Set(v)}");
             }

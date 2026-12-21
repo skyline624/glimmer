@@ -40,7 +40,8 @@ public sealed unsafe class Engine : IDisposable
     readonly nint h, y, x, xs, q, rows, identity, select, table, angles, top, pool;
     readonly nint hostH, hostRows, hostSelect, hostTop, hostTable;
     readonly Dictionary<(int, int), Kernel> products = [];
-    readonly Kernel normFirst, normNext, swiglu, projectLocal, projectGlobal, attend, topKernel;
+    readonly Kernel[] norms;
+    readonly Kernel swiglu, projectLocal, projectGlobal, attend, topKernel;
     readonly int tableStride, vocab, headPitch;
     readonly Stack<int> freeUnits = new();
     readonly int[] references;
@@ -76,13 +77,12 @@ public sealed unsafe class Engine : IDisposable
                 loader.Vector(b + "attn_q_norm.weight"), loader.Vector(b + "attn_k_norm.weight"),
                 isLocal, isLocal ? 1 + index / Layout.UnitLayers : 0, index % Layout.UnitLayers);
         }
-        output = loader.Load("output.weight");
+        output = loader.Load("output.weight"); // lignes complétées à un multiple de 256
         outputNorm = loader.Vector("output_norm.weight");
-        headPitch = (vocab + 127) / 128 * 128;
+        headPitch = (vocab + 255) / 256 * 256;
 
         float eps = file.Number("muse-glimmer.attention.layer_norm_rms_epsilon");
-        normFirst = Gpu.Load(StateKernels.Norm(Width, false, eps));
-        normNext = Gpu.Load(StateKernels.Norm(Width, true, eps));
+        norms = Enumerable.Range(0, 4).Select(parts => Gpu.Load(StateKernels.Norm(Width, parts, eps))).ToArray();
         swiglu = Gpu.Load(StateKernels.Swiglu(Ffn, 3));
         projectLocal = Gpu.Load(AttentionKernels.Project(true));
         projectGlobal = Gpu.Load(AttentionKernels.Project(false));
@@ -90,8 +90,8 @@ public sealed unsafe class Engine : IDisposable
         topKernel = Gpu.Load(StateKernels.Top(vocab, headPitch, file.Number("muse-glimmer.logit_scale"), file.Number("muse-glimmer.final_logit_softcapping"), 64));
         foreach (int width in new[] { Width, 4096, Ffn })
         {
-            products[(width, 1)] = Gpu.Load(ProductKernels.Vector(width, 4));
-            foreach (int n in new[] { 8, 16, 32, 64 }) products[(width, n)] = Gpu.Load(ProductKernels.Matrix(width, n, 8));
+            products[(width, 1)] = Gpu.Load(ProductKernels.Vector(width, width == Width ? 16 : 4));
+            foreach (int n in new[] { 8, 16, 32 }) products[(width, n)] = Gpu.Load(ProductKernels.Matrix(width, n, n == 8 ? 8 : 16, Parts(width, n)));
         }
 
         h = Gpu.Alloc((long)MaxBatch * Width * 4); hostH = Gpu.AllocHost((long)MaxBatch * Width * 4);
@@ -173,18 +173,23 @@ public sealed unsafe class Engine : IDisposable
 
     // ---- Calcul ------------------------------------------------------------------------------------------------
 
-    void Multiply(Matrix m, int tokens, int pitch)
+    // Réglages issus du microbanc (glimmer micro) : tuile de jetons et découpage de la largeur.
+    static int Tile(int tokens) => tokens == 1 ? 1 : tokens <= 8 ? 8 : tokens <= 16 ? 16 : 32;
+    static int Parts(int width, int tile) => tile == 1 ? 1 : width == Ffn ? 3 : width == 4096 && tile == 32 ? 2 : 1;
+
+    /// <summary>y = matrice × activations ; renvoie le nombre de tranches à additionner dans y.</summary>
+    int Multiply(Matrix m, int tokens, int rows)
     {
-        int size = tokens == 1 ? 1 : tokens <= 8 ? 8 : tokens <= 16 ? 16 : tokens <= 32 ? 32 : 64;
+        int size = Tile(tokens), parts = Parts(m.Columns, size), tiles = (tokens + size - 1) / size;
         var k = products[(m.Columns, size)];
-        int blocks = (m.Rows + k.Threads / 2 - 1) / (k.Threads / 2);
-        if (size == 1) Gpu.Launch(k, blocks, m.Weights, m.Scales, x, xs, y);
-        else
-        {
-            int tiles = (tokens + size - 1) / size;
-            Gpu.Launch(k, blocks * tiles, m.Weights, m.Scales, x, xs, y, pitch, m.Columns, tiles);
-        }
+        int blocks = (m.Rows + k.Threads / 2 - 1) / (k.Threads / 2) * parts;
+        if (size == 1) Gpu.Launch(k, blocks, m.Weights, m.Scales, x, xs, y, rows);
+        else Gpu.Launch(k, blocks * tiles, m.Weights, m.Scales, x, xs, y, rows * parts, m.Columns, tiles, rows);
+        return parts;
     }
+
+    /// <summary>Ajoute la sortie y au résidu, normalise et quantifie l'entrée du sous-bloc suivant.</summary>
+    void Next(int count, int parts, nint post, nint pre, nint which) => Gpu.Launch(norms[parts], count, h, y, post, pre, x, xs, which, parts * Width);
 
     void Embed(ReadOnlySpan<Step> steps)
     {
@@ -223,7 +228,7 @@ public sealed unsafe class Engine : IDisposable
         dirty.Clear();
         Gpu.Upload(h, hostH, (long)n * Width * 4); Gpu.Upload(rows, hostRows, n * 8); Gpu.Upload(select, hostSelect, logits * 4);
 
-        Gpu.Launch(normFirst, n, h, y, layers[0].AttnNorm, layers[0].AttnNorm, x, xs, identity, 0);
+        Next(n, 0, 0, layers[0].AttnNorm, identity);
         for (int i = 0; i < Layers; i++)
         {
             var l = layers[i];
@@ -231,13 +236,12 @@ public sealed unsafe class Engine : IDisposable
             Multiply(l.Qkv, n, AttentionKernels.Rows);
             Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
             Gpu.Launch(attend, n * 2, q, pages, map, tableStride, rows, y, x, xs, l.Local ? Window : int.MaxValue);
-            Multiply(l.O, n, Width);
-            Gpu.Launch(normNext, n, h, y, l.AttnPost, l.FfnNorm, x, xs, identity, Width);
+            Next(n, Multiply(l.O, n, Width), l.AttnPost, l.FfnNorm, identity);
             Multiply(l.Up, n, 2 * Ffn);
             Gpu.Launch(swiglu, n * 3, y, x, xs);
-            Multiply(l.Down, n, Width);
-            if (i + 1 < Layers) Gpu.Launch(normNext, n, h, y, l.FfnPost, layers[i + 1].AttnNorm, x, xs, identity, Width);
-            else if (logits > 0) Gpu.Launch(normNext, logits, h, y, l.FfnPost, outputNorm, x, xs, select, Width);
+            int parts = Multiply(l.Down, n, Width);
+            if (i + 1 < Layers) Next(n, parts, l.FfnPost, layers[i + 1].AttnNorm, identity);
+            else if (logits > 0) Next(logits, parts, l.FfnPost, outputNorm, select);
         }
         for (int first = 0; first < logits; first += LogitRows)
         {

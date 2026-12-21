@@ -42,7 +42,7 @@ public sealed unsafe class WeightLoader(Gpu gpu, Gguf file)
         int columns = parts[0].Columns, groups = columns / 256, rows = parts.Sum(p => p.Rows);
         if (parts.Any(p => p.Type != GgufType.Q4K || p.Columns != columns || p.Columns % 256 != 0)) throw new InvalidDataException($"Matrices incompatibles : {string.Join(", ", names)}");
         if (parts.SkipLast(1).Any(p => p.Rows % 16 != 0)) throw new InvalidDataException("Empilement non aligné sur 16 lignes.");
-        int tiles = (rows + 127) / 128 * 8, weightBytes = groups * Layout.TileBytes, scaleBytes = groups * Layout.TileScaleBytes;
+        int tiles = (rows + 255) / 256 * 16, weightBytes = groups * Layout.TileBytes, scaleBytes = groups * Layout.TileScaleBytes;
         nint weights = gpu.Alloc((long)tiles * weightBytes), scales = gpu.Alloc((long)tiles * scaleBytes);
         var owner = new (int Part, int Tile)[tiles];
         int next = 0;

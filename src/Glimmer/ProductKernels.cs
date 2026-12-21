@@ -13,17 +13,19 @@ public static class ProductKernels
     }
 
     /// <summary>Un seul vecteur : un warp par tuile de 16 lignes, dp4a. Limité par la bande passante de la carte.
-    /// Paramètres : poids, échelles, x, xs, sortie.</summary>
-    public static KernelSource Vector(int width, int warps)
+    /// Paramètres : poids, échelles, x, xs, sortie, lignes. `parts` découpe la largeur en tranches (blocs plus nombreux).</summary>
+    public static KernelSource Vector(int width, int warps, int parts = 1)
     {
-        int groups = width / Layout.Group;
-        var a = new Asm($"gemv_{width}_{warps}", warps * 32);
+        int all = width / Layout.Group, groups = all / parts;
+        var a = new Asm($"gemv_{width}_{warps}_{parts}", warps * 32);
         string w = a.Ptr(), sc = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), y = a.Ptr();
         string tid = a.Tid(), lane = a.And(tid, 31), c = a.And(lane, 3), r = a.Shr(lane, 2);
-        string tile = a.Mad(a.Block(), warps, a.Shr(tid, 5));
-        w = a.At(a.At(w, tile, groups * Layout.TileBytes), lane, 64);
-        sc = a.At(a.At(sc, tile, groups * Layout.TileScaleBytes), r, 4);
-        x = a.At(x, c, 64);
+        string block = a.Block(), part = a.U("rem.u32", block, parts), tile = a.Mad(a.U("div.u32", block, parts), warps, a.Shr(tid, 5));
+        string column = a.Mul(part, groups);
+        w = a.At(a.At(a.At(w, tile, all * Layout.TileBytes), column, Layout.TileBytes), lane, 64);
+        sc = a.At(a.At(a.At(sc, tile, all * Layout.TileScaleBytes), column, Layout.TileScaleBytes), r, 4);
+        x = a.At(a.At(x, column, 256), c, 64); xs = a.At(xs, column, Layout.MaxBatch * 8);
+        string rows = a.Int();
         string f0 = a.F("mov.f32", Hex(0)), f1 = a.F("mov.f32", Hex(0)), mask = a.B("mov.b32", "0x0F0F0F0F");
         // Lecture anticipée : le groupe suivant est demandé avant de calculer le groupe courant.
         var next = Load4(a, "b32", "global", w, 0, 16);
@@ -44,7 +46,7 @@ public static class ProductKernels
             Accumulate(a, sc, g, xs, d0, d1, f0, f1);
         }
         a.Reduce("add.f32", f0, 2, 1); a.Reduce("add.f32", f1, 2, 1);
-        string dst = a.At(y, a.Mad(tile, 16, r), 4);
+        string dst = a.At(y, a.Mad(part, rows, a.Mad(tile, 16, r)), 4);
         a.If(a.P("setp.eq.u32", c, 0), () => { a.Op($"st.global.f32 [{dst}], {f0}"); a.Op($"st.global.f32 [{dst}+32], {f1}"); });
         return a.Build();
     }
@@ -73,25 +75,30 @@ public static class ProductKernels
 
     /// <summary>Lot de jetons : Tensor Cores INT8 (mma.m16n8k32). Chaque bloc traite warps×16 lignes et `tokens` jetons ;
     /// les activations du groupe courant passent par la mémoire partagée.
-    /// Paramètres : poids, échelles, x, xs, sortie, pas de sortie (flottants), pas de x (octets), tuiles de jetons.</summary>
-    public static KernelSource Matrix(int width, int tokens, int warps)
+    /// Paramètres : poids, échelles, x, xs, sortie, pas de sortie (flottants), pas de x (octets), tuiles de jetons,
+    /// lignes. `parts` découpe la largeur en tranches de colonnes calculées par des blocs différents.</summary>
+    public static KernelSource Matrix(int width, int tokens, int warps, int parts = 1)
     {
-        int groups = width / Layout.Group, tiles = tokens / 8, words = tokens * 2 / warps;
-        if (words is not (2 or 4 or 8 or 16)) throw new ArgumentException("Découpage de la tuile d'activations non pris en charge.");
-        var a = new Asm($"gemm_{width}_{tokens}_{warps}", warps * 32);
+        int all = width / Layout.Group, groups = all / parts, tiles = tokens / 8, share = warps / tiles, words = share == 0 ? 0 : 16 / share;
+        if (words is not (2 or 4 or 8 or 16) || warps % tiles != 0) throw new ArgumentException("Découpage de la tuile d'activations non pris en charge.");
+        var a = new Asm($"gemm_{width}_{tokens}_{warps}_{parts}", warps * 32);
         string w = a.Ptr(), sc = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), y = a.Ptr();
-        string stride = a.Int(), pitch = a.Int(), columns = a.Int();
+        string stride = a.Int(), pitch = a.Int(), columns = a.Int(), rows = a.Int();
         a.Shared("tile", tokens * 256);
-        string tid = a.Tid(), lane = a.And(tid, 31), c = a.And(lane, 3), r = a.Shr(lane, 2), block = a.Block();
+        string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), c = a.And(lane, 3), r = a.Shr(lane, 2), block = a.Block();
         string token = a.Mul(a.U("rem.u32", block, columns), tokens);
-        string tile = a.Mad(a.U("div.u32", block, columns), warps, a.Shr(tid, 5));
-        w = a.At(a.At(w, tile, groups * Layout.TileBytes), lane, 64);
-        sc = a.At(a.At(sc, tile, groups * Layout.TileScaleBytes), r, 4);
-        // Copie de la tuile : le fil tid prend `words` mots à partir de l'octet tid·words·4 de (jeton local, 256 octets).
-        string offset = a.Mul(tid, words * 4), source = a.L("mul.wide.u32", a.U("add.u32", token, a.Shr(offset, 8)), pitch);
-        source = a.L("add.u64", a.L("add.u64", source, x), a.L("cvt.u64.u32", a.And(offset, 255)));
-        string buffer = a.U("mov.u32", "tile"), put = a.U("add.u32", buffer, offset);
-        string get = a.U("add.u32", buffer, a.Mad(r, 256, a.Mul(c, 64)));
+        string rest = a.U("div.u32", block, columns), slab = a.U("rem.u32", rest, parts), tile = a.Mad(a.U("div.u32", rest, parts), warps, warp);
+        string column = a.Mul(slab, groups);
+        w = a.At(a.At(a.At(w, tile, all * Layout.TileBytes), column, Layout.TileBytes), lane, 64);
+        sc = a.At(a.At(a.At(sc, tile, all * Layout.TileScaleBytes), column, Layout.TileScaleBytes), r, 4);
+        x = a.At(x, column, 256); xs = a.At(xs, column, Layout.MaxBatch * 8);
+        // Mémoire partagée rangée [tranche][huit jetons][voie] : chaque lecture d'un warp couvre 256 octets contigus,
+        // sans conflit de banques. Le warp v copie `words` mots par voie pour les jetons 8·(v/share)….
+        string part = a.U("rem.u32", warp, share), eight = a.U("div.u32", warp, share);
+        string source = a.L("mad.wide.u32", a.U("add.u32", token, a.Mad(eight, 8, r)), pitch, x);
+        source = a.At(source, a.Mad(c, 64, a.Mul(part, words * 4)), 1);
+        string buffer = a.U("mov.u32", "tile"), get = a.U("add.u32", buffer, a.Mul(lane, 8));
+        string put = a.U("add.u32", get, a.Mad(part, words / 2 * tiles * 256, a.Mul(eight, 256)));
         string scaleX = a.At(xs, a.Mad(c, 2, token), 8);
         string mask = a.B("mov.b32", "0x0F0F0F0F");
         var acc = Enumerable.Range(0, tiles).Select(_ => a.Regs("f32", 4)).ToArray();
@@ -110,10 +117,13 @@ public static class ProductKernels
         {
             var q = nextQ;
             a.Barrier();
-            int n = Math.Min(words, 4);
-            for (int i = 0; i < words; i += n) a.Op($"st.shared.v{n}.b32 [{put}+{i * 4}], {Set(nextX[i..(i + n)])}");
+            for (int i = 0; i < words; i += 2) a.Op($"st.shared.v2.b32 [{put}+{i / 2 * tiles * 256}], {Set(nextX[i..(i + 2)])}");
             a.Barrier();
-            if (g + 1 < groups) { nextQ = Load4(a, "b32", "global", w, (g + 1) * Layout.TileBytes, 16); nextX = LoadX(g + 1); }
+            // Petits lots : la mémoire de la carte limite, tout est demandé d'avance. Grands lots : le calcul limite, les poids
+            // suivants reprennent les registres au fur et à mesure qu'ils se libèrent.
+            bool lazy = tokens >= 64;
+            if (g + 1 < groups && !lazy) { nextQ = Load4(a, "b32", "global", w, (g + 1) * Layout.TileBytes, 16); nextX = LoadX(g + 1); }
+            if (lazy) nextQ = new string[16];
             var dots = Enumerable.Range(0, tiles).Select(_ => a.Regs("s32", 4)).ToArray();
             foreach (var d in dots.SelectMany(v => v)) a.Op($"mov.b32 {d}, 0");
             for (int s = 0; s < 8; s++)
@@ -127,8 +137,14 @@ public static class ProductKernels
                 for (int t = 0; t < tiles; t++)
                 {
                     var b = a.Regs("b32", 2);
-                    a.Op($"ld.shared.v2.b32 {Set(b)}, [{get}+{t * 2048 + s * 8}]");
+                    a.Op($"ld.shared.v2.b32 {Set(b)}, [{get}+{(s * tiles + t) * 256}]");
                     a.Op($"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {Set(dots[t])}, {Set(frag)}, {Set(b)}, {Set(dots[t])}");
+                }
+                if (lazy && g + 1 < groups && s % 2 == 1)
+                {
+                    int part4 = s / 2 * 4;
+                    Load4(a, "b32", "global", w, (g + 1) * Layout.TileBytes + part4 * 4, 4).CopyTo(nextQ, part4);
+                    if (s == 5) nextX = LoadX(g + 1);
                 }
             }
             var (s0, m0) = Scale(a, sc, g * Layout.TileScaleBytes);
@@ -146,8 +162,8 @@ public static class ProductKernels
                 }
             }
         }
-        // Sortie [jeton][ligne].
-        string row = a.Mad(tile, 16, r);
+        // Sortie [jeton][tranche de colonnes][ligne] : les tranches sont additionnées par le noyau suivant.
+        string row = a.Mad(slab, rows, a.Mad(tile, 16, r));
         for (int t = 0; t < tiles; t++)
         for (int j = 0; j < 2; j++)
         {

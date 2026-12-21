@@ -95,9 +95,10 @@ public sealed unsafe class Gpu
         nint module;
         fixed (byte* l = log, t = text)
         {
-            int* options = stackalloc int[] { 5, 6 }; // journal d'erreurs et sa taille
-            void** values = stackalloc void*[] { l, (void*)log.Length };
-            int status = Cuda.cuModuleLoadDataEx(out module, t, 2, options, values);
+            // Journal d'erreurs, sa taille, puis limite de registres : un bloc doit tenir dans les 65 536 registres d'un SM.
+            int* options = stackalloc int[] { 5, 6, 0 };
+            void** values = stackalloc void*[] { l, (void*)log.Length, (void*)Math.Min(255, 65536 / source.Threads) };
+            int status = Cuda.cuModuleLoadDataEx(out module, t, 3, options, values);
             if (status != 0)
                 throw new InvalidOperationException($"PTX refusé ({source.Name}, {status}) : {Marshal.PtrToStringUTF8((nint)l)}\n" +
                     string.Join('\n', source.Ptx.Split('\n').Select((s, i) => $"{i + 1,5} {s}")));
