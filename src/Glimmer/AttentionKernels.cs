@@ -46,6 +46,60 @@ public static class AttentionKernels
         return a.L("add.u64", a.At(pages, index, Layout.UnitBytes), a.L("mul.wide.u32", head, Layout.HeadBytes(cache.Bits, cache.Positions)));
     }
 
+    // ---- Brouillon DFlash : cinq couches, huit têtes KV, anneau de positions par emplacement ------------------------
+    public const int DraftLayers = 5, DraftHeads = 8, DraftPages = 33;
+    public static readonly int DraftLayerBytes = DraftHeads * Layout.HeadBytes(Layout.LocalBits, Layout.LocalPage), DraftSlotBytes = DraftPages * DraftLayers * DraftLayerBytes;
+
+    static string DraftPage(Asm a, string layer, string slot, string page, string head) =>
+        a.L("add.u64", a.L("mad.wide.u32", a.Mad(slot, DraftPages, a.U("rem.u32", page, DraftPages)), DraftLayers * DraftLayerBytes, layer), a.L("mul.wide.u32", head, Layout.HeadBytes(Layout.LocalBits, Layout.LocalPage)));
+
+    /// <summary>Écrit K et V dans le cache du brouillon. Un bloc par (jeton, couche·8 + tête). Paramètres : y, poids de la norme K
+    /// [couche][128], cache (première couche), lignes (emplacement ou -1, position), angles, pas de y, ligne du premier K,
+    /// colonnes (couches × 8). Lignes d'une couche : 8 têtes K puis 8 têtes V.</summary>
+    public static KernelSource DraftStore()
+    {
+        var a = new Asm("draft_store", 64);
+        string y = a.Ptr(), kw = a.Ptr(), pages = a.Ptr(), rows = a.Ptr(), angles = a.Ptr(), stride = a.Int(), firstRow = a.Int(), columns = a.Int();
+        string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block(), t = a.U("div.u32", block, columns), column = a.U("rem.u32", block, columns);
+        string layer = a.Shr(column, 3), head = a.And(column, 7), slot = a.Reg("u32"), pos = a.Reg("u32"), stop = a.Label();
+        a.Op($"ld.global.v2.u32 {{{slot}, {pos}}}, [{a.At(rows, t, 8)}]");
+        a.Branch(stop, a.P("setp.eq.u32", slot, "0xffffffff"));
+        string rowK = a.U("add.u32", firstRow, a.Mad(layer, 2 * DraftHeads * Dim, a.Mul(head, Dim)));
+        string page = DraftPage(a, a.At(pages, layer, DraftLayerBytes), slot, a.Shr(pos, 6), head);
+        StoreKeyValue(a, new(true), a.At(y, a.Mul(t, stride), 2), rowK, a.U("add.u32", rowK, DraftHeads * Dim), a.At(kw, layer, Dim * 4), a.At(angles, pos, Dim * 4), page, pos, lane, warp);
+        a.Mark(stop);
+        return a.Build();
+    }
+
+    /// <summary>Norme et RoPE des Q du brouillon, rangés pour Attend(draft). Un bloc par (jeton, tête KV), quatre têtes Q.
+    /// Paramètres : y, poids de la norme Q, q, lignes, angles, pas de y.</summary>
+    public static KernelSource DraftQuery()
+    {
+        var a = new Asm("draft_query", 128);
+        string y = a.Ptr(), qw = a.Ptr(), q = a.Ptr(), rows = a.Ptr(), angles = a.Ptr(), stride = a.Int();
+        string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block(), t = a.Shr(block, 3), head = a.And(block, 7), pos = a.Reg("u32");
+        a.Op($"ld.global.u32 {pos}, [{a.At(rows, t, 8)}+4]");
+        string d = a.Mul(lane, 4);
+        var v = StateKernels.Halves(a, a.At(a.At(y, a.Mul(t, stride), 2), a.Mad(a.Mad(head, 4, warp), Dim, d), 2), 0);
+        string sum = a.F("mov.f32", Hex(0));
+        foreach (var f in v) a.Op($"fma.rn.f32 {sum}, {f}, {f}, {sum}");
+        a.Reduce("add.f32", sum);
+        string inverse = a.F("rsqrt.approx.f32", a.F("fma.rn.f32", sum, Hex(1.0 / Dim), Hex(1e-5)));
+        var w = a.Regs("f32", 4); var turn = a.Regs("f32", 4);
+        a.Op($"ld.global.v4.f32 {Set(w)}, [{a.At(qw, d, 4)}]"); a.Op($"ld.global.v4.f32 {Set(turn)}, [{a.At(a.At(angles, pos, Dim * 4), d, 4)}]");
+        q = a.At(q, a.Mad(a.Shr(t, 2), 8, head), QueryBytes);
+        string row = a.Mad(a.And(t, 3), 4, warp);
+        for (int i = 0; i < 2; i++)
+        {
+            string re = a.F("mul.f32", a.F("mul.f32", v[2 * i], inverse), w[2 * i]), im = a.F("mul.f32", a.F("mul.f32", v[2 * i + 1], inverse), w[2 * i + 1]);
+            string x = a.F("fma.rn.f32", a.F("neg.f32", im), turn[2 * i + 1], a.F("mul.f32", re, turn[2 * i])), z = a.F("fma.rn.f32", im, turn[2 * i], a.F("mul.f32", re, turn[2 * i + 1]));
+            string dim = a.U("add.u32", d, 2 * i), kk = a.And(dim, 15);
+            string word = a.Mad(a.Mad(a.And(row, 7), 4, a.And(a.Shr(kk, 1), 3)), 32, a.Mad(a.Shr(dim, 4), 4, a.U("add.u32", a.Shr(row, 3), a.Mul(a.Shr(kk, 3), 2))));
+            a.Op($"st.global.b32 [{a.At(q, word, 4)}], {Pack(a, x, z)}");
+        }
+        return a.Build();
+    }
+
     /// <summary>Quantifie les valeurs v d'une voie avec le groupe de 32 formé par ses voisines, écrit (s, o) et rend les codes.</summary>
     static string[] Encode(Asm a, Cache cache, string[] v, int[] neighbours, string first, string scales)
     {
@@ -124,15 +178,24 @@ public static class AttentionKernels
                 a.Op($"st.global.b32 [{a.At(q, word, 4)}], {Pack(a, v[2 * i], v[2 * i + 1])}");
             }
         }
-        string page = Page(a, cache, pages, table, a.U("div.u32", pos, cache.Positions), head), local = a.And(pos, cache.Positions - 1);
+        string page = Page(a, cache, pages, table, a.U("div.u32", pos, cache.Positions), head);
+        StoreKeyValue(a, cache, y, a.Mad(head, Dim, RowK), a.Mad(head, Dim, RowV), kw, rope ? a.At(angles, pos, Dim * 4) : null, page, pos, lane, warp);
+        return a.Build();
+    }
+
+    /// <summary>Le warp 0 normalise, tourne (angle : cos/sin de la position), quantifie et écrit K ; le warp 1 écrit V.</summary>
+    static void StoreKeyValue(Asm a, Cache cache, string y, string rowK, string rowV, string kw, string? turnAt, string page, string pos, string lane, string warp)
+    {
+        bool rope = turnAt != null;
+        string local = a.And(pos, cache.Positions - 1);
         string end = a.Label(), notK = a.Label();
         a.Branch(notK, a.P("setp.ne.u32", warp, 0));
         a.Branch(end, a.P("setp.ge.u32", lane, 16));
         {
             // Voie = groupe·4 + c : huit dimensions 32·groupe + 8·i + 2·c + {0, 1}, qui remplissent des mots entiers.
-            string c = a.And(lane, 3), group = a.Shr(lane, 2), start = a.Mad(group, 32, a.Mul(c, 2)), from = a.U("add.u32", a.Mad(head, Dim, RowK), start);
+            string c = a.And(lane, 3), group = a.Shr(lane, 2), start = a.Mad(group, 32, a.Mul(c, 2)), from = a.U("add.u32", rowK, start);
             var v = new string[8]; var w = a.Regs("f32", 8); string sum = a.F("mov.f32", Hex(0));
-            string at = a.At(y, from, 2), weights = a.At(kw, start, 4), angle = rope ? a.At(a.At(angles, pos, Dim * 4), start, 4) : "";
+            string at = a.At(y, from, 2), weights = a.At(kw, start, 4), angle = rope ? a.At(turnAt!, start, 4) : "";
             var turn = a.Regs("f32", 8);
             for (int i = 0; i < 4; i++)
             {
@@ -172,7 +235,7 @@ public static class AttentionKernels
         a.Branch(end, a.P("setp.ne.u32", warp, 1));
         {
             // Voie = groupe·8 + e : dimensions 32·groupe + 8·i + e. Chaque position remplit des demi-mots entiers.
-            string e = a.And(lane, 7), group = a.Shr(lane, 3), at = a.At(y, a.U("add.u32", a.Mad(head, Dim, RowV), a.Mad(group, 32, e)), 2);
+            string e = a.And(lane, 7), group = a.Shr(lane, 3), at = a.At(y, a.U("add.u32", rowV, a.Mad(group, 32, e)), 2);
             var v = new string[4];
             for (int i = 0; i < 4; i++) { string h = a.Reg("b16"); a.Op($"ld.global.b16 {h}, [{at}+{i * 16}]"); v[i] = a.F("cvt.f32.f16", h); }
             var codes = Encode(a, cache, v, [4, 2, 1], a.P("setp.eq.u32", e, 0), a.At(page, a.Mad(local, 4, group), 4) + $"+{cache.ValueScales}");
@@ -189,24 +252,38 @@ public static class AttentionKernels
             }
         }
         a.Mark(end);
-        return a.Build();
     }
 
     /// <summary>Produit scalaire, softmax en ligne, combinaison des V, porte sigmoïde et quantification pour la projection O.
     /// Les huit warps se partagent les positions par tranches de 16 puis fusionnent leurs résultats partiels.
     /// Paramètres : q, pages de la couche, table, pas de table, lignes, y (porte), x, échelles, ratios, sommes, fenêtre (positions visibles).</summary>
-    public static KernelSource Attend(bool isLocal)
+    /// <remarks>Mode brouillon (draft) : les 16 lignes sont quatre jetons d'un même bloc × quatre têtes Q ; elles voient toutes
+    /// les positions [début, fin). Paramètres : q, pages de la couche, plages (emplacement, début, fin, -), sortie FP16
+    /// [jeton][32 têtes × 128].</remarks>
+    public static KernelSource Attend(bool isLocal, bool draft = false)
     {
         var cache = new Cache(isLocal);
-        var a = new Asm(isLocal ? "attend_local" : "attend_global", 256);
-        string q = a.Ptr(), pages = a.Ptr(), table = a.Ptr(), tableStride = a.Int(), rows = a.Ptr(), y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), window = a.Int();
+        var a = new Asm(draft ? "attend_draft" : isLocal ? "attend_local" : "attend_global", 256);
+        string q = a.Ptr(), pages = a.Ptr(), table = "", tableStride = "", rows = "", y = "", x = "", xs = "", ratios = "", sums = "", window = "", output = "";
+        if (draft) { rows = a.Ptr(); output = a.Ptr(); }
+        else { table = a.Ptr(); tableStride = a.Int(); rows = a.Ptr(); y = a.Ptr(); x = a.Ptr(); xs = a.Ptr(); ratios = a.Ptr(); sums = a.Ptr(); window = a.Int(); }
         a.Shared("merge", 4 * 8192);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
-        string t = a.Shr(block, 1), head = a.And(block, 1), slot = a.Reg("u32"), pos = a.Reg("u32");
-        a.Op($"ld.global.v2.u32 {{{slot}, {pos}}}, [{a.At(rows, t, 8)}]");
-        table = a.At(table, a.Mul(slot, tableStride), 4);
-        string c = a.And(lane, 3), r = a.Shr(lane, 2);
-        string end = a.U("add.u32", pos, 1), low = a.U("sub.u32", a.U("max.u32", end, window), window);
+        string c = a.And(lane, 3), r = a.Shr(lane, 2), t, head, slot = a.Reg("u32"), pos, end, low;
+        if (draft)
+        {
+            t = a.Shr(block, 3); head = a.And(block, 7);
+            low = a.Reg("u32"); end = a.Reg("u32");
+            a.Op($"ld.global.v4.u32 {Set([slot, low, end, a.Reg("u32")])}, [{a.At(rows, t, 16)}]");
+            pos = a.U("sub.u32", end, 1);
+        }
+        else
+        {
+            t = a.Shr(block, 1); head = a.And(block, 1); pos = a.Reg("u32");
+            a.Op($"ld.global.v2.u32 {{{slot}, {pos}}}, [{a.At(rows, t, 8)}]");
+            table = a.At(table, a.Mul(slot, tableStride), 4);
+            end = a.U("add.u32", pos, 1); low = a.U("sub.u32", a.U("max.u32", end, window), window);
+        }
         q = a.At(a.At(q, block, QueryBytes), lane, 128);
         var query = a.Regs("b32", 32);
         for (int i = 0; i < 32; i += 4) a.Op($"ld.global.v4.b32 {Set(query[i..(i + 4)])}, [{q}+{i * 4}]");
@@ -235,7 +312,7 @@ public static class AttentionKernels
 
         a.Loop(a.U("add.u32", a.Shr(low, 4), warp), a.U("add.u32", a.Shr(pos, 4), 1), 8, step =>
         {
-            string page = Page(a, cache, pages, table, a.U("div.u32", step, stepsPerPage), head), inner = a.And(step, stepsPerPage - 1);
+            string index = a.U("div.u32", step, stepsPerPage), page = draft ? DraftPage(a, pages, slot, index, head) : Page(a, cache, pages, table, index, head), inner = a.And(step, stepsPerPage - 1);
             string inside = a.At(page, inner, 16 * cache.KeyBytes), keys = a.At(inside, kLane, 1), values = a.At(inside, vLane, 1), scales = a.At(a.At(page, inner, 256), scaleLane, 1);
             int half = perVoice / 4; // mots par demi-tranche de huit positions
             var k = a.Regs("b32", 2 * half); var packed = a.Regs("b32", 2 * half);
@@ -377,6 +454,17 @@ public static class AttentionKernels
             }
             a.Mark(next);
             a.Barrier();
+        }
+        if (draft)
+        {
+            string stop = a.Label();
+            a.Branch(stop, a.P("setp.ne.u32", warp, 0));
+            // Ligne r = jeton·4 + tête du groupe ; r et r+8 : jetons r/4 et r/4 + 2.
+            string token = a.Mad(t, 4, a.Shr(r, 2)), into = a.Mad(a.Mad(head, 4, a.And(r, 3)), Dim, a.Mul(c, 2)), target = a.At(output, a.Mad(token, 32 * Dim, into), 2);
+            for (int j = 0; j < 16; j++)
+                for (int i = 0; i < 2; i++) a.Op($"st.global.b32 [{target}+{i * 2 * 32 * Dim * 2 + j * 16}], {Pack(a, acc[j][2 * i], acc[j][2 * i + 1])}");
+            a.Mark(stop);
+            return a.Build();
         }
         // Le warp 0 dépose les 16×128 valeurs, puis chaque warp quantifie un groupe (deux têtes) après la porte.
         a.Branch(finish, a.P("setp.ne.u32", warp, 0));

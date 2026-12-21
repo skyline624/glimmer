@@ -97,12 +97,13 @@ public static class StateKernels
     /// <summary>Fin d'un sous-bloc et début du suivant, un bloc par jeton :
     /// h += y/rms(y, 1e-8)·post, puis z = h/rms(h, eps)·pre, quantifié.
     /// Paramètres : h, y, post, pre, x, échelles, ratios, sommes, sélection (u32 : jeton source de chaque sortie), pas de y (flottants).
-    /// y est la somme de `parts` tranches consécutives (voir ProductKernels) ; 0 : début du modèle, sans résidu.</summary>
-    public static KernelSource Norm(int width, int parts, float eps)
+    /// y est la somme de `parts` tranches consécutives (voir ProductKernels) ; 0 : début du modèle, sans résidu.
+    /// fresh : z part de y seul, sans résidu ni norme de sortie.</summary>
+    public static KernelSource Norm(int width, int parts, float eps, bool fresh = false)
     {
         int groups = width / 256;
         bool residual = parts > 0;
-        var a = new Asm($"norm_{width}_{parts}", 256);
+        var a = new Asm($"norm_{width}_{parts}{(fresh ? "_fresh" : "")}", 256);
         string h = a.Ptr(), y = a.Ptr(), post = a.Ptr(), pre = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), select = a.Ptr(), stride = a.Int();
         a.Shared("partial", 32);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), index = a.Block(), t = a.Reg("u32");
@@ -122,8 +123,14 @@ public static class StateKernels
         }
         string[][] Gather(string p) => column.Select(c => Load8(a, p, c)).ToArray();
         string[][] Slab(int k) => column.Select(c => Half8(a, y, c, k * width * 2)).ToArray();
-        var v = Gather(h);
-        if (residual)
+        var v = fresh ? Slab(0) : Gather(h);
+        if (fresh)
+            for (int k = 1; k < parts; k++)
+            {
+                var more = Slab(k);
+                for (int i = 0; i < turns; i++) for (int j = 0; j < 8; j++) a.Op($"add.f32 {v[i][j]}, {v[i][j]}, {more[i][j]}");
+            }
+        else if (residual)
         {
             var d = Slab(0); var w = Gather(post);
             for (int k = 1; k < parts; k++)
@@ -202,7 +209,7 @@ public static class StateKernels
     public static KernelSource Top(int vocab, int pitch, float scale, float cap, int keep)
     {
         const int bins = 2048; // pas de 1/64 sous le maximum
-        var a = new Asm("top", 256);
+        var a = new Asm($"top_{keep}", 256);
         string y = a.Ptr(), output = a.Ptr();
         a.Shared("partial", 32); a.Shared("bins", bins * 4);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
@@ -212,7 +219,7 @@ public static class StateKernels
             string h = a.Reg("b16");
             a.Op($"ld.global.b16 {h}, [{a.At(y, i, 2)}]");
             string v = a.F("cvt.f32.f16", h);
-            return a.F("mul.f32", a.F("tanh.approx.f32", a.F("mul.f32", v, Hex(scale / cap))), Hex(cap));
+            return cap == 0 ? a.F("mul.f32", v, Hex(scale)) : a.F("mul.f32", a.F("tanh.approx.f32", a.F("mul.f32", v, Hex(scale / cap))), Hex(cap));
         }
         string max = a.F("mov.f32", Hex(-1e30));
         a.Loop(tid, vocab, 256, i => a.Op($"max.f32 {max}, {max}, {Logit(i)}"));

@@ -18,7 +18,7 @@ public static class Layout
     /// <summary>Octets de ratios par groupe : FP32 [groupe][jeton].</summary>
     public const int RatioBytes = MaxBatch * 4;
 
-    public static int Slabs(int width) => width switch { 19968 => 3, 4096 => 2, _ => 1 };
+    public static int Slabs(int width) => width switch { 33280 => 5, 19968 => 3, 4096 => 2, _ => 1 };
 
     /// <summary>Position (octet) de la colonne k (0..255) dans un groupe d'activations ou une paire de lignes de poids.</summary>
     public static int Column(int k) => (k % 16 / 4) * 64 + (k / 32 * 2 + k % 32 / 16) * 4 + k % 4;

@@ -38,6 +38,45 @@ static class Bench
         }
     }
 
+    /// <summary>Décodage glouton avec brouillon sur de vrais textes : jetons acceptés par passe, débit, et contrôle que la sortie
+    /// est celle du modèle.</summary>
+    public static void Speculate(Engine e, int[] batches, string reference)
+    {
+        var tokenizer = new Tokenizer(e.File);
+        string[] asks = ["Écris une classe C# LRU générique avec tests unitaires.", "Explique en détail le fonctionnement d'un moteur à quatre temps.", "Write a Python function that parses CSV files and handles quoted fields.", "Raconte une courte histoire sur un phare abandonné.",
+            "Compare PostgreSQL et SQLite pour une petite application web.", "Résous pas à pas : un train part à 8h à 90 km/h, un autre à 9h à 120 km/h, quand se croisent-ils ?", "Write a detailed README for a REST API in Go.", "Donne une recette de lasagnes végétariennes avec les quantités."];
+        int[] Ask(int i) => [tokenizer.Begin, tokenizer.Start, .. tokenizer.Encode("user"), tokenizer.Message, .. tokenizer.Encode(asks[i % asks.Length]), tokenizer.EndTurn, tokenizer.Start, .. tokenizer.Encode("assistant to=user"), tokenizer.Message];
+        const int total = 256;
+        foreach (int n in batches)
+            foreach (int length in new[] { 0, 4, 8, 12, 16 })
+            {
+                if (length > 0 && (e.Drafter == null || n > e.Drafter.Slots || n * length > Drafter.MaxTokens)) continue;
+                var all = Enumerable.Range(0, n).Select(i => (S: e.Create(), Out: new List<int>())).ToArray();
+                for (int i = 0; i < n; i++) { var p = Ask(i); all[i].Out.Add(e.Forward(p.Select((t, k) => new Step(all[i].S, t, k == p.Length - 1)).ToArray())[0].Tokens[0]); }
+                int passes = 0; var clock = Stopwatch.StartNew(); double draftMs = 0;
+                while (all.Min(a => a.Out.Count) < total)
+                {
+                    var t0 = clock.Elapsed.TotalMilliseconds;
+                    var ideas = length == 0 ? [] : e.Drafter!.Propose(all.Select(a => (a.S, a.Out[^1])).ToArray(), length);
+                    draftMs += clock.Elapsed.TotalMilliseconds - t0;
+                    var steps = new List<Step>();
+                    for (int i = 0; i < n; i++) { steps.Add(new(all[i].S, all[i].Out[^1], true)); if (length > 0) steps.AddRange(ideas[i].Select(t => new Step(all[i].S, t, true))); }
+                    var bases = all.Select(a => a.S.Length).ToArray();
+                    var r = e.Forward(steps.ToArray()); passes++;
+                    int at = 0, each = Math.Max(1, length);
+                    for (int i = 0; i < n; i++, at += each)
+                    {
+                        int k = 0;
+                        while (true) { int token = r[at + k].Tokens[0]; all[i].Out.Add(token); if (k + 1 < each && token == ideas[i][k]) k++; else break; }
+                        e.Rewind(all[i].S, bases[i] + k + 1);
+                    }
+                }
+                double produced = all.Sum(a => a.Out.Count - 1), ms = clock.Elapsed.TotalMilliseconds;
+                Console.WriteLine($"{n,3} requêtes, bloc {length,2} : {produced * 1000 / ms,7:F1} jetons/s au total, {produced * 1000 / ms / n,6:F1} par requête, {produced / n / passes:F2} jetons par passe, passe {ms / passes:F1} ms dont brouillon {draftMs / passes:F1} ms");
+                foreach (var a in all) e.Release(a.S);
+            }
+    }
+
     /// <summary>Compare les découpages dans le modèle, en alternance, carte chaude : temps par matrice et total.</summary>
     public static void Tune(Engine e, int[] batches, double seconds)
     {

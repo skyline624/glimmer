@@ -7,7 +7,7 @@ using Glimmer;
 /// on rejoue les jetons de la référence et on compare la distribution à chaque position.</summary>
 static class Reference
 {
-    record Case(string Name, int[] Prompt, int[] Tokens, int[][] TopTokens, double[][] TopLogprobs);
+    internal record Case(string Name, int[] Prompt, int[] Tokens, int[][] TopTokens, double[][] TopLogprobs);
 
     static readonly string[] Texts =
     [

@@ -27,6 +27,9 @@ switch (args.FirstOrDefault())
         using (var engine = Load()) Bench.Tune(engine, Option("--requests", "8,16,32,64,512").Split(',').Select(int.Parse).ToArray(), double.Parse(Option("--seconds", "1")));
         return 0;
     case "latency": Latency.Run(); return 0;
+    case "speculate":
+        using (var engine = Load()) Bench.Speculate(engine, Option("--requests", "1,2,4,8,16").Split(',').Select(int.Parse).ToArray(), reference);
+        return 0;
     case "peak": Peak.Run(); return 0;
     case "micro":
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();
@@ -38,7 +41,7 @@ switch (args.FirstOrDefault())
 Engine Load()
 {
     var clock = Stopwatch.StartNew();
-    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")) });
+    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")), DraftPath = args.Contains("--no-draft") ? null : Option("--draft", Path.Combine(Path.GetDirectoryName(model)!, "dflash-" + Path.GetFileName(model))), DraftSlots = int.Parse(Option("--draft-slots", "16")) });
     Console.WriteLine($"chargement {clock.Elapsed.TotalSeconds:F1} s, cache {engine.TotalUnits} unités ({(long)engine.TotalUnits * Layout.UnitBytes >> 20} Mio)");
     return engine;
 }
