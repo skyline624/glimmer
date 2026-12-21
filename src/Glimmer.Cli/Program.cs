@@ -1,0 +1,26 @@
+using System.Diagnostics;
+using Glimmer;
+
+string Option(string name, string missing) { int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : missing; }
+string model = Option("--model", "/mnt/donnees/modeles/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+
+string reference = Option("--reference", ".cache/reference.json");
+switch (args.FirstOrDefault())
+{
+    case "reference": await Reference.Create(Option("--url", "http://127.0.0.1:8130"), Option("--sources", "/mnt/donnees/llama.cpp/docs"), reference); return 0;
+    case "check":
+        using (var engine = Load()) return Reference.Compare(engine, reference, int.Parse(Option("--chunk", "512"))) ? 0 : 1;
+    case "bench":
+        using (var engine = Load())
+            Bench.Run(engine, Option("--requests", "1,2,4,8,16,32,64,128").Split(',').Select(int.Parse).ToArray(), int.Parse(Option("--context", "512")), int.Parse(Option("--steps", "48")), args.Contains("--profile"));
+        return 0;
+    default: Console.Error.WriteLine("Usage : glimmer check|bench|reference [--model F] [--reference F]"); return 2;
+}
+
+Engine Load()
+{
+    var clock = Stopwatch.StartNew();
+    var engine = new Engine(model, 0, new());
+    Console.WriteLine($"chargement {clock.Elapsed.TotalSeconds:F1} s, cache {engine.TotalUnits} unités ({(long)engine.TotalUnits * Layout.UnitBytes >> 20} Mio)");
+    return engine;
+}

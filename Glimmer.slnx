@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Glimmer.Cli/Glimmer.Cli.csproj" />
+    <Project Path="src/Glimmer/Glimmer.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Glimmer.Tests/Glimmer.Tests.csproj" />
+  </Folder>
+</Solution>

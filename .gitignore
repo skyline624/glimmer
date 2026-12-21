@@ -1,0 +1,6 @@
+**/bin/
+**/obj/
+*.gguf
+.env*
+results/raw/
+.cache/

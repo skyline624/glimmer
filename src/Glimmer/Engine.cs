@@ -1,0 +1,272 @@
+namespace Glimmer;
+
+/// <summary>Conversation présente dans le cache d'attention. Units[classe][page] : unité mémoire, ou -1 si hors fenêtre.</summary>
+public sealed class Sequence
+{
+    internal Sequence(int slot) => Slot = slot;
+    public int Slot { get; }
+    public int Length { get; internal set; }
+    internal List<int>[] Units { get; } = [[], [], [], []];
+}
+
+public readonly record struct Step(Sequence Sequence, int Token, bool Logits);
+
+/// <summary>Meilleurs candidats d'une position, triés par logit décroissant ; LogSum normalise en log-probabilités.</summary>
+public sealed record Candidates(int[] Tokens, float[] Logits, float LogSum);
+
+public sealed record EngineOptions
+{
+    /// <summary>Conversations simultanées et positions maximum par conversation.</summary>
+    public int Slots { get; init; } = 128;
+    public int MaxContext { get; init; } = 131072;
+    /// <summary>Mémoire laissée libre sur la carte (Mio).</summary>
+    public int MarginMb { get; init; } = 400;
+    /// <summary>Limite le cache d'attention (Mio) ; 0 = toute la mémoire restante.</summary>
+    public int CacheMb { get; init; }
+}
+
+/// <summary>Modèle Muse-Glimmer complet sur une carte. Forward calcule un lot de jetons appartenant à des conversations
+/// quelconques, en préremplissage comme en décodage.</summary>
+public sealed unsafe class Engine : IDisposable
+{
+    public const int Width = 6656, Ffn = 19968, Layers = 52, Window = 2048, MaxBatch = Layout.MaxBatch, LogitRows = 64;
+    readonly record struct Layer(Matrix Qkv, Matrix O, Matrix Up, Matrix Down, nint AttnNorm, nint AttnPost, nint FfnNorm, nint FfnPost, nint QNorm, nint KNorm, bool Local, int Class, int Inner);
+
+    readonly Gguf file;
+    readonly GgufTensor embedding;
+    readonly Layer[] layers = new Layer[Layers];
+    readonly Matrix output;
+    readonly nint outputNorm;
+    readonly nint h, y, x, xs, q, rows, identity, select, table, angles, top, pool;
+    readonly nint hostH, hostRows, hostSelect, hostTop, hostTable;
+    readonly Dictionary<(int, int), Kernel> products = [];
+    readonly Kernel normFirst, normNext, swiglu, projectLocal, projectGlobal, attend, topKernel;
+    readonly int tableStride, vocab, headPitch;
+    readonly Stack<int> freeUnits = new();
+    readonly int[] references;
+    readonly Stack<int> freeSlots = new();
+    readonly HashSet<int> dirty = [];
+
+    public Gpu Gpu { get; }
+    public Gguf File => file;
+    public EngineOptions Options { get; }
+    public int TotalUnits => references.Length;
+    public int FreeUnits => freeUnits.Count;
+    public int Vocabulary => vocab;
+
+    public Engine(string path, int device, EngineOptions options)
+    {
+        Options = options;
+        Gpu = new(device);
+        file = new(path);
+        if ((string)file.Metadata["general.architecture"] != "muse-glimmer") throw new InvalidDataException("Architecture muse-glimmer attendue.");
+        embedding = file["token_embd.weight"];
+        vocab = embedding.Rows;
+        var loader = new WeightLoader(Gpu, file);
+        int global = 0, local = 0;
+        for (int i = 0; i < Layers; i++)
+        {
+            string b = $"blk.{i}.";
+            bool isLocal = i % 4 != 3;
+            int index = isLocal ? local++ : global++;
+            layers[i] = new(
+                loader.Load(b + "attn_q.weight", b + "attn_k.weight", b + "attn_v.weight", b + "attn_gate.weight"), loader.Load(b + "attn_output.weight"),
+                loader.Load(b + "ffn_gate.weight", b + "ffn_up.weight"), loader.Load(b + "ffn_down.weight"),
+                loader.Vector(b + "attn_norm.weight"), loader.Vector(b + "post_attention_norm.weight"), loader.Vector(b + "ffn_norm.weight"), loader.Vector(b + "post_ffw_norm.weight"),
+                loader.Vector(b + "attn_q_norm.weight"), loader.Vector(b + "attn_k_norm.weight"),
+                isLocal, isLocal ? 1 + index / Layout.UnitLayers : 0, index % Layout.UnitLayers);
+        }
+        output = loader.Load("output.weight");
+        outputNorm = loader.Vector("output_norm.weight");
+        headPitch = (vocab + 127) / 128 * 128;
+
+        float eps = file.Number("muse-glimmer.attention.layer_norm_rms_epsilon");
+        normFirst = Gpu.Load(StateKernels.Norm(Width, false, eps));
+        normNext = Gpu.Load(StateKernels.Norm(Width, true, eps));
+        swiglu = Gpu.Load(StateKernels.Swiglu(Ffn, 3));
+        projectLocal = Gpu.Load(AttentionKernels.Project(true));
+        projectGlobal = Gpu.Load(AttentionKernels.Project(false));
+        attend = Gpu.Load(AttentionKernels.Attend());
+        topKernel = Gpu.Load(StateKernels.Top(vocab, headPitch, file.Number("muse-glimmer.logit_scale"), file.Number("muse-glimmer.final_logit_softcapping"), 64));
+        foreach (int width in new[] { Width, 4096, Ffn })
+        {
+            products[(width, 1)] = Gpu.Load(ProductKernels.Vector(width, 4));
+            foreach (int n in new[] { 8, 16, 32, 64 }) products[(width, n)] = Gpu.Load(ProductKernels.Matrix(width, n, 8));
+        }
+
+        h = Gpu.Alloc((long)MaxBatch * Width * 4); hostH = Gpu.AllocHost((long)MaxBatch * Width * 4);
+        y = Gpu.Alloc((long)MaxBatch * Ffn * 8);
+        x = Gpu.Alloc((long)MaxBatch * Ffn);
+        xs = Gpu.Alloc((long)Ffn / 256 * MaxBatch * 8);
+        q = Gpu.Alloc((long)MaxBatch * 2 * AttentionKernels.QueryBytes);
+        rows = Gpu.Alloc(MaxBatch * 8); hostRows = Gpu.AllocHost(MaxBatch * 8);
+        identity = Gpu.Alloc(MaxBatch * 4); Gpu.Upload<int>(identity, Enumerable.Range(0, MaxBatch).ToArray());
+        select = Gpu.Alloc(MaxBatch * 4); hostSelect = Gpu.AllocHost(MaxBatch * 4);
+        top = Gpu.Alloc((long)MaxBatch * StateKernels.CandidateStride); hostTop = Gpu.AllocHost((long)MaxBatch * StateKernels.CandidateStride);
+        tableStride = (options.MaxContext + 63) / 64;
+        table = Gpu.Alloc(4L * options.Slots * tableStride * 4); hostTable = Gpu.AllocHost(4L * options.Slots * tableStride * 4);
+        angles = Gpu.Alloc((long)options.MaxContext * 128 * 4);
+        Gpu.Upload<float>(angles, Angles(options.MaxContext, file.Number("muse-glimmer.rope.freq_base_swa")));
+
+        long cache = Gpu.FreeBytes - ((long)options.MarginMb << 20);
+        if (options.CacheMb > 0) cache = Math.Min(cache, (long)options.CacheMb << 20);
+        int units = (int)(cache / Layout.UnitBytes);
+        if (units < 4) throw new InvalidOperationException("Mémoire insuffisante pour le cache d'attention.");
+        pool = Gpu.Alloc((long)units * Layout.UnitBytes);
+        references = new int[units];
+        for (int i = units - 1; i >= 0; i--) freeUnits.Push(i);
+        for (int i = options.Slots - 1; i >= 0; i--) freeSlots.Push(i);
+    }
+
+    static float[] Angles(int positions, double theta)
+    {
+        var a = new float[positions * 128];
+        Parallel.For(0, positions, p =>
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                var (s, c) = Math.SinCos(p * Math.Pow(theta, -2.0 * i / 128));
+                a[p * 128 + 2 * i] = (float)c; a[p * 128 + 2 * i + 1] = (float)s;
+            }
+        });
+        return a;
+    }
+
+    // ---- Cache d'attention -------------------------------------------------------------------------------------
+
+    public Sequence Create() => freeSlots.Count > 0 ? new(freeSlots.Pop()) : throw new InvalidOperationException("Plus d'emplacement libre.");
+    public int FreeSlots => freeSlots.Count;
+
+    public void Release(Sequence s)
+    {
+        foreach (var list in s.Units) { foreach (int u in list) Drop(u); list.Clear(); }
+        s.Length = 0;
+        freeSlots.Push(s.Slot);
+    }
+
+    void Drop(int unit) { if (unit >= 0 && --references[unit] == 0) freeUnits.Push(unit); }
+
+    /// <summary>Unités à réserver pour ajouter `count` jetons.</summary>
+    public int UnitsNeeded(Sequence s, int count) => 4 * ((s.Length + count + 63) / 64 - s.Units[0].Count);
+
+    void Reserve(Sequence s, int length)
+    {
+        if (length > Options.MaxContext) throw new InvalidOperationException("Contexte maximal dépassé.");
+        for (int c = 0; c < 4; c++)
+            while (s.Units[c].Count * 64 < length)
+            {
+                if (!freeUnits.TryPop(out int unit)) throw new InvalidOperationException("Cache d'attention plein.");
+                references[unit] = 1;
+                ((int*)hostTable)[(c * Options.Slots + s.Slot) * tableStride + s.Units[c].Count] = unit;
+                s.Units[c].Add(unit);
+                dirty.Add(c * Options.Slots + s.Slot);
+            }
+    }
+
+    /// <summary>Rend les pages locales sorties de la fenêtre.</summary>
+    void Trim(Sequence s)
+    {
+        int gone = Math.Max(0, s.Length + 1 - Window) / 64;
+        for (int c = 1; c < 4; c++)
+            for (int p = gone - 1; p >= 0 && s.Units[c][p] >= 0; p--) { Drop(s.Units[c][p]); s.Units[c][p] = -1; }
+    }
+
+    // ---- Calcul ------------------------------------------------------------------------------------------------
+
+    void Multiply(Matrix m, int tokens, int pitch)
+    {
+        int size = tokens == 1 ? 1 : tokens <= 8 ? 8 : tokens <= 16 ? 16 : tokens <= 32 ? 32 : 64;
+        var k = products[(m.Columns, size)];
+        int blocks = (m.Rows + k.Threads / 2 - 1) / (k.Threads / 2);
+        if (size == 1) Gpu.Launch(k, blocks, m.Weights, m.Scales, x, xs, y);
+        else
+        {
+            int tiles = (tokens + size - 1) / size;
+            Gpu.Launch(k, blocks * tiles, m.Weights, m.Scales, x, xs, y, pitch, m.Columns, tiles);
+        }
+    }
+
+    void Embed(ReadOnlySpan<Step> steps)
+    {
+        byte* source = file.Pointer(embedding);
+        var tokens = new int[steps.Length];
+        for (int i = 0; i < tokens.Length; i++) tokens[i] = (uint)steps[i].Token < (uint)vocab ? steps[i].Token : throw new ArgumentOutOfRangeException(nameof(steps), "Jeton hors vocabulaire.");
+        float eps = file.Number("muse-glimmer.attention.layer_norm_rms_epsilon");
+        void One(int i)
+        {
+            var row = new Span<float>((float*)hostH + (long)i * Width, Width);
+            Q4K.Row(source + (long)tokens[i] * (Width / 256) * Q4K.Bytes, row);
+            double sum = 0;
+            foreach (float v in row) sum += v * v;
+            float scale = (float)(1 / Math.Sqrt(sum / Width + eps));
+            foreach (ref float v in row) v *= scale;
+        }
+        if (tokens.Length < 8) for (int i = 0; i < tokens.Length; i++) One(i); else Parallel.For(0, tokens.Length, One);
+    }
+
+    /// <summary>Calcule un lot (au plus MaxBatch jetons, dans l'ordre pour chaque conversation) et renvoie les candidats
+    /// des jetons marqués Logits, dans l'ordre du lot.</summary>
+    public Candidates[] Forward(ReadOnlySpan<Step> steps)
+    {
+        int n = steps.Length;
+        if (n is 0 or > MaxBatch) throw new ArgumentOutOfRangeException(nameof(steps));
+        Embed(steps);
+        int logits = 0;
+        for (int i = 0; i < n; i++)
+        {
+            var s = steps[i].Sequence;
+            Reserve(s, s.Length + 1);
+            ((int*)hostRows)[2 * i] = s.Slot; ((int*)hostRows)[2 * i + 1] = s.Length++;
+            if (steps[i].Logits) ((int*)hostSelect)[logits++] = i;
+        }
+        foreach (int slot in dirty) { nint o = (nint)((long)slot * tableStride * 4); Gpu.Upload(table + o, hostTable + o, tableStride * 4); }
+        dirty.Clear();
+        Gpu.Upload(h, hostH, (long)n * Width * 4); Gpu.Upload(rows, hostRows, n * 8); Gpu.Upload(select, hostSelect, logits * 4);
+
+        Gpu.Launch(normFirst, n, h, y, layers[0].AttnNorm, layers[0].AttnNorm, x, xs, identity, 0);
+        for (int i = 0; i < Layers; i++)
+        {
+            var l = layers[i];
+            nint pages = pool + l.Inner * Layout.PageLayerBytes, map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
+            Multiply(l.Qkv, n, AttentionKernels.Rows);
+            Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
+            Gpu.Launch(attend, n * 2, q, pages, map, tableStride, rows, y, x, xs, l.Local ? Window : int.MaxValue);
+            Multiply(l.O, n, Width);
+            Gpu.Launch(normNext, n, h, y, l.AttnPost, l.FfnNorm, x, xs, identity, Width);
+            Multiply(l.Up, n, 2 * Ffn);
+            Gpu.Launch(swiglu, n * 3, y, x, xs);
+            Multiply(l.Down, n, Width);
+            if (i + 1 < Layers) Gpu.Launch(normNext, n, h, y, l.FfnPost, layers[i + 1].AttnNorm, x, xs, identity, Width);
+            else if (logits > 0) Gpu.Launch(normNext, logits, h, y, l.FfnPost, outputNorm, x, xs, select, Width);
+        }
+        for (int first = 0; first < logits; first += LogitRows)
+        {
+            int count = Math.Min(LogitRows, logits - first);
+            if (first > 0) // les noyaux lisent toujours le début de x et xs
+            {
+                Gpu.Copy(x, x + first * Width, (long)count * Width);
+                for (int g = 0; g < Width / 256; g++) Gpu.Copy(xs + g * MaxBatch * 8, xs + (g * MaxBatch + first) * 8, count * 8);
+            }
+            Multiply(output, count, headPitch);
+            Gpu.Launch(topKernel, count, y, top + first * StateKernels.CandidateStride);
+        }
+        Gpu.Download(hostTop, top, (long)logits * StateKernels.CandidateStride);
+        Gpu.Wait();
+        for (int i = 0; i < n; i++) if (i + 1 == n || steps[i + 1].Sequence != steps[i].Sequence) Trim(steps[i].Sequence);
+
+        var result = new Candidates[logits];
+        for (int i = 0; i < logits; i++)
+        {
+            byte* p = (byte*)hostTop + i * StateKernels.CandidateStride;
+            int count = *(int*)p;
+            var tokens = new int[count]; var values = new float[count];
+            for (int k = 0; k < count; k++) { tokens[k] = *(int*)(p + 8 + k * 8); values[k] = -*(float*)(p + 12 + k * 8); }
+            Array.Sort(values, tokens);
+            for (int k = 0; k < count; k++) values[k] = -values[k];
+            result[i] = new(tokens, values, *(float*)(p + 4));
+        }
+        return result;
+    }
+
+    public void Dispose() => file.Dispose();
+}
