@@ -9,6 +9,13 @@ public sealed class Sequence
     internal List<int>[] Units { get; } = [[], [], [], []];
 }
 
+/// <summary>État figé du cache après un préfixe, réutilisable par d'autres conversations.</summary>
+public sealed class Snapshot
+{
+    public required int Length { get; init; }
+    internal int[][] Units { get; init; } = [];
+}
+
 public readonly record struct Step(Sequence Sequence, int Token, bool Logits);
 
 /// <summary>Meilleurs candidats d'une position, triés par logit décroissant ; LogSum normalise en log-probabilités.</summary>
@@ -146,6 +153,45 @@ public sealed unsafe class Engine : IDisposable
         foreach (var list in s.Units) { foreach (int u in list) Drop(u); list.Clear(); }
         s.Length = 0;
         freeSlots.Push(s.Slot);
+    }
+
+    /// <summary>Fige l'état courant sans copie : la conversation d'origine n'écrit qu'au-delà de cette longueur.</summary>
+    public Snapshot Capture(Sequence s)
+    {
+        foreach (var list in s.Units) foreach (int u in list) if (u >= 0) references[u]++;
+        return new() { Length = s.Length, Units = s.Units.Select(u => u.ToArray()).ToArray() };
+    }
+
+    public void Drop(Snapshot s) { foreach (var list in s.Units) foreach (int u in list) Drop(u); }
+
+    /// <summary>Unités à copier pour repartir d'un instantané (dernières pages incomplètes).</summary>
+    public static int RestoreCost(Snapshot s) => Enumerable.Range(0, 4).Count(c => s.Length % Positions(c) != 0);
+
+    /// <summary>Nouvelle conversation reprenant un instantané. Les pages pleines sont partagées, les incomplètes copiées.</summary>
+    public Sequence Restore(Snapshot from)
+    {
+        if (freeUnits.Count < RestoreCost(from)) throw new InvalidOperationException("Cache d'attention plein.");
+        var s = Create();
+        for (int c = 0; c < 4; c++)
+        {
+            for (int p = 0; p < from.Units[c].Length; p++)
+            {
+                int unit = from.Units[c][p];
+                if (unit >= 0 && p == from.Units[c].Length - 1 && from.Length % Positions(c) != 0)
+                {
+                    int copy = freeUnits.Pop();
+                    references[copy] = 1;
+                    Gpu.Copy(pool + (nint)((long)copy * Layout.UnitBytes), pool + (nint)((long)unit * Layout.UnitBytes), Layout.UnitBytes);
+                    unit = copy;
+                }
+                else if (unit >= 0) references[unit]++;
+                s.Units[c].Add(unit);
+                ((int*)hostTable)[(c * Options.Slots + s.Slot) * tableStride + p] = Math.Max(unit, 0);
+            }
+            dirty.Add(c * Options.Slots + s.Slot);
+        }
+        s.Length = from.Length;
+        return s;
     }
 
     void Drop(int unit) { if (unit >= 0 && --references[unit] == 0) freeUnits.Push(unit); }

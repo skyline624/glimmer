@@ -39,6 +39,25 @@ static class Reference
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(cases));
     }
 
+    public static async Task<int> CompareTokens(string model, string url, string sources)
+    {
+        using var file = new Gguf(model); var tokenizer = new Tokenizer(file); using var http = new HttpClient();
+        var texts = Directory.EnumerateFiles(sources, "*.*", SearchOption.AllDirectories).Where(f => Path.GetExtension(f) is ".md" or ".cpp" or ".py" or ".txt" or ".jinja" or ".json" && new FileInfo(f).Length < 300_000)
+            .Order(StringComparer.Ordinal).Where((_, i) => i % 7 == 0).Take(300).Select(File.ReadAllText).ToList();
+        texts.Add("Où est l'été ? Ça coûte 12 345,67 €… 日本語のテキスト、中文字符。 Привет, мир! مرحبا بالعالم 🎉👨‍👩‍👧 e\u0301te\u0301 I'LL we've\r\n\r\n\t  fin   ");
+        int bad = 0; long total = 0; double ms = 0;
+        foreach (var t in texts)
+        {
+            var r = await http.PostAsJsonAsync(url + "/tokenize", new { content = t, add_special = false, parse_special = false });
+            int[] wanted = (await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("tokens").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+            var clock = Stopwatch.StartNew(); var got = tokenizer.Encode(t); ms += clock.Elapsed.TotalMilliseconds; total += got.Count;
+            if (tokenizer.Decode(got) != t) { bad++; Console.WriteLine("aller-retour infidèle"); }
+            if (!got.SequenceEqual(wanted)) { bad++; int i = got.Zip(wanted).TakeWhile(p => p.First == p.Second).Count(); Console.WriteLine($"écart au jeton {i} : « {tokenizer.Decode(got.Skip(i).Take(4))} » / « {tokenizer.Decode(wanted.Skip(i).Take(4))} »"); }
+        }
+        Console.WriteLine($"{texts.Count} textes, {total} jetons, {bad} écarts, {total / ms / 1000:F2} million de jetons/s");
+        return bad == 0 ? 0 : 1;
+    }
+
     public static bool Compare(Engine engine, string path, int chunk)
     {
         var cases = JsonSerializer.Deserialize<Case[]>(File.ReadAllText(path))!;

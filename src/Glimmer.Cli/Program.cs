@@ -14,6 +14,11 @@ switch (args.FirstOrDefault())
         using (var engine = Load())
             Bench.Run(engine, Option("--requests", "1,2,4,8,16,32,64,128").Split(',').Select(int.Parse).ToArray(), int.Parse(Option("--context", "512")), int.Parse(Option("--steps", "48")), args.Contains("--profile"));
         return 0;
+    case "serve":
+        Server.Run(Load(), Option("--url", "http://127.0.0.1:8130"), Option("--name", "muse-glimmer"), int.Parse(Option("--mixed", "192")));
+        return 0;
+    case "tokens": // compare le découpage de texte à celui de llama-server
+        return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "/mnt/donnees/llama.cpp"));
     case "tune":
         using (var engine = Load()) Bench.Tune(engine, Option("--requests", "8,16,32,64,512").Split(',').Select(int.Parse).ToArray(), double.Parse(Option("--seconds", "1")));
         return 0;
@@ -23,13 +28,13 @@ switch (args.FirstOrDefault())
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();
         Micro.Run(List("--tokens", "1,8,32,128,512"), List("--widths", "6656,19968,4096"), List("--warps", "4,8,16"), List("--tiles", "8,16,32,64"), List("--stacks", "1,2"), double.Parse(Option("--seconds", "2")));
         return 0;
-    default: Console.Error.WriteLine("Usage : glimmer check|bench|tune|micro|peak|reference [--model F] [--reference F]"); return 2;
+    default: Console.Error.WriteLine("Usage : glimmer serve|check|bench|tune|micro|peak|reference [--model F] [--reference F]"); return 2;
 }
 
 Engine Load()
 {
     var clock = Stopwatch.StartNew();
-    var engine = new Engine(model, 0, new());
+    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")) });
     Console.WriteLine($"chargement {clock.Elapsed.TotalSeconds:F1} s, cache {engine.TotalUnits} unités ({(long)engine.TotalUnits * Layout.UnitBytes >> 20} Mio)");
     return engine;
 }
