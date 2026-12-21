@@ -242,6 +242,10 @@ public sealed unsafe class Engine : IDisposable
         s.Length = length;
     }
 
+    /// <summary>Confirme des jetons déjà calculés après un Rewind.</summary>
+    internal void Advance(Sequence s, int count) => s.Length += count;
+    public bool CanDraft(Sequence s) => s.DraftSlot >= 0;
+
     /// <summary>Rend les pages locales sorties de la fenêtre.</summary>
     void Trim(Sequence s)
     {

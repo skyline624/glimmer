@@ -29,7 +29,7 @@ static class Server
         {
             var s = scheduler.Stats;
             return Results.Text($"glimmer_active_requests {s.Active}\nglimmer_waiting_requests {s.Waiting}\nglimmer_cache_units_free {s.FreeUnits}\nglimmer_cache_units_total {s.TotalUnits}\nglimmer_prefix_snapshots {s.Snapshots}\n" +
-                $"glimmer_prompt_tokens_total {s.PromptTokens}\nglimmer_cached_tokens_total {s.CachedTokens}\nglimmer_generated_tokens_total {s.GeneratedTokens}\nglimmer_passes_total {s.Passes}\nglimmer_preemptions_total {s.Preemptions}\n" +
+                $"glimmer_prompt_tokens_total {s.PromptTokens}\nglimmer_cached_tokens_total {s.CachedTokens}\nglimmer_generated_tokens_total {s.GeneratedTokens}\nglimmer_passes_total {s.Passes}\nglimmer_preemptions_total {s.Preemptions}\nglimmer_drafted_tokens_total {s.Drafted}\nglimmer_accepted_draft_tokens_total {s.Accepted}\n" +
                 FormattableString.Invariant($"glimmer_busy_seconds_total {s.BusySeconds:F3}\n"));
         });
         app.MapPost("/tokenize", async (HttpContext http) =>

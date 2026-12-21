@@ -37,7 +37,7 @@ public sealed class Request
     internal Dictionary<int, int> Counts = [];
 }
 
-public sealed record SchedulerStats(int Active, int Waiting, int FreeUnits, int TotalUnits, int Snapshots, long PromptTokens, long CachedTokens, long GeneratedTokens, long Passes, long Preemptions, double BusySeconds);
+public sealed record SchedulerStats(int Active, int Waiting, int FreeUnits, int TotalUnits, int Snapshots, long PromptTokens, long CachedTokens, long GeneratedTokens, long Passes, long Preemptions, long Drafted, long Accepted, double BusySeconds);
 
 /// <summary>Regroupement continu : à chaque passe, un jeton par conversation en génération, complété par des morceaux
 /// d'invites. Les préfixes calculés sont gardés tant que la mémoire le permet.</summary>
@@ -53,7 +53,7 @@ public sealed class Scheduler : IDisposable
     readonly Dictionary<(int, ulong), Entry> entries = [];
     readonly Thread thread;
     volatile bool stopping;
-    long tick, prompts, cached, generated, passes, preemptions, busy;
+    long tick, prompts, cached, generated, passes, preemptions, busy, drafted, accepted;
 
     /// <param name="engine">Moteur, utilisé ensuite par le seul fil de l'ordonnanceur.</param>
     /// <param name="mixedBatch">Jetons par passe quand des conversations génèrent déjà : plus grand = invites plus
@@ -67,7 +67,7 @@ public sealed class Scheduler : IDisposable
     }
 
     public SchedulerStats Stats => new(active.Count, waiting.Count + incoming.Count, engine.FreeUnits, engine.TotalUnits, entries.Count, Volatile.Read(ref prompts), Volatile.Read(ref cached),
-        Volatile.Read(ref generated), Volatile.Read(ref passes), Volatile.Read(ref preemptions), Stopwatch.GetElapsedTime(0, Volatile.Read(ref busy)).TotalSeconds);
+        Volatile.Read(ref generated), Volatile.Read(ref passes), Volatile.Read(ref preemptions), Volatile.Read(ref drafted), Volatile.Read(ref accepted), Stopwatch.GetElapsedTime(0, Volatile.Read(ref busy)).TotalSeconds);
     public Exception? Failure { get; private set; }
 
     public void Submit(Request r)
@@ -176,7 +176,7 @@ public sealed class Scheduler : IDisposable
     // ---- Passe ---------------------------------------------------------------------------------------------------
 
     readonly List<Step> steps = [];
-    readonly List<Request> outputs = [];
+    readonly List<(Request Request, int First, int[] Ideas)> outputs = [];
 
     void Pass()
     {
@@ -192,10 +192,18 @@ public sealed class Scheduler : IDisposable
             waiting.AddFirst(victim); Interlocked.Increment(ref preemptions);
         }
         steps.Clear(); outputs.Clear();
-        int generating = 0;
-        foreach (var r in active) if (r.Pending == 1) { steps.Add(new(r.Sequence!, r.Tokens[^1], true)); outputs.Add(r); generating++; }
+        var ideas = Speculate();
+        int generating = 0, results0 = 0;
+        foreach (var r in active)
+        {
+            if (r.Pending != 1) continue;
+            int[] next = ideas.GetValueOrDefault(r) ?? [];
+            outputs.Add((r, results0, next)); results0 += 1 + next.Length; generating++;
+            steps.Add(new(r.Sequence!, r.Tokens[^1], true));
+            foreach (int t in next) steps.Add(new(r.Sequence!, t, true));
+        }
         // Les tuiles de calcul font 64 jetons : on complète jusqu'à un multiple.
-        int budget = generating == 0 ? Engine.MaxBatch : Math.Min(Engine.MaxBatch, Math.Max(mixedBatch, (generating + 127) / 64 * 64));
+        int budget = generating == 0 ? Engine.MaxBatch : Math.Min(Engine.MaxBatch, Math.Max(mixedBatch, (steps.Count + 127) / 64 * 64));
         var ready = new List<Request>();
         foreach (var r in active)
         {
@@ -205,17 +213,44 @@ public sealed class Scheduler : IDisposable
             foreach (int c in r.Checkpoints) if (c > from && c < from + count) { count = c - from; break; }
             bool last = count == r.Pending;
             for (int i = 0; i < count; i++) steps.Add(new(r.Sequence!, r.Tokens[from + i], last && i == count - 1));
-            if (last) outputs.Add(r); else r.Pending -= count;
+            if (last) outputs.Add((r, results0++, [])); else r.Pending -= count;
             if (Array.IndexOf(r.Checkpoints, from + count) >= 0) ready.Add(r);
         }
         var results = engine.Forward(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(steps));
         foreach (var r in ready) Keep(r);
-        for (int i = 0; i < outputs.Count; i++) Accept(outputs[i], results[i]);
+        foreach (var (r, first, next) in outputs)
+        {
+            // Le modèle a calculé tout le bloc : on garde ses propres choix tant qu'ils suivent la proposition.
+            var s = r.Sequence!; int begin = s.Length - next.Length;
+            for (int i = 0; i <= next.Length; i++)
+            {
+                engine.Rewind(s, begin + i);
+                bool going = Accept(r, results[first + i]);
+                if (next.Length > 0 && i > 0) Interlocked.Increment(ref accepted);
+                if (!going || i == next.Length || r.Tokens[^1] != next[i]) break;
+                engine.Advance(s, 1);
+            }
+        }
         Interlocked.Increment(ref passes);
         Interlocked.Add(ref busy, Stopwatch.GetTimestamp() - start);
     }
 
-    void Accept(Request r, Candidates c)
+    /// <summary>Propose des jetons pour les conversations en génération. La taille du bloc suit la charge (mesures :
+    /// glimmer speculate) : au-delà de 16 conversations, le calcul est mieux employé à les servir directement.</summary>
+    Dictionary<Request, int[]> Speculate()
+    {
+        var all = active.Where(r => r.Pending == 1).ToArray();
+        if (engine.Drafter is not { } drafter || all.Length is 0 or > 16) return [];
+        int length = active.Count > all.Length || all.Length > 4 ? 4 : all.Length == 1 ? 12 : 8;
+        var usable = all.Where(r => engine.CanDraft(r.Sequence!) && r.MaxTokens - r.Produced > 1 && r.Sequence!.Length + length <= engine.Options.MaxContext).ToArray();
+        if (usable.Length == 0) return [];
+        var blocks = drafter.Propose(usable.Select(r => (r.Sequence!, r.Tokens[^1])).ToArray(), length);
+        Interlocked.Add(ref drafted, usable.Length * (length - 1));
+        return usable.Zip(blocks).ToDictionary(p => p.First, p => p.Second);
+    }
+
+    /// <summary>Choisit et transmet un jeton ; faux si la conversation est terminée.</summary>
+    bool Accept(Request r, Candidates c)
     {
         int token = Sample(r, c, out float log);
         if (r.Produced++ == 0) r.FirstTokenMs = Stopwatch.GetElapsedTime(r.Arrival).TotalMilliseconds;
@@ -225,9 +260,10 @@ public sealed class Scheduler : IDisposable
         var top = r.TopLogprobs == 0 ? [] : c.Tokens.Take(r.TopLogprobs).Select((t, i) => (t, c.Logits[i] - c.LogSum)).ToArray();
         bool more;
         try { more = r.OnToken(new(token, log, top)); }
-        catch (Exception e) { Console.Error.WriteLine(e); End(r, Finish.Error, e.Message); return; }
-        if (r.StopTokens.Contains(token) || !more) End(r, Finish.Stop);
-        else if (r.Produced >= r.MaxTokens || r.Tokens.Count >= engine.Options.MaxContext) End(r, Finish.Length);
+        catch (Exception e) { Console.Error.WriteLine(e); End(r, Finish.Error, e.Message); return false; }
+        if (r.StopTokens.Contains(token) || !more) { End(r, Finish.Stop); return false; }
+        if (r.Produced >= r.MaxTokens || r.Tokens.Count >= engine.Options.MaxContext) { End(r, Finish.Length); return false; }
+        return true;
     }
 
     void End(Request r, Finish finish, string? error = null)
