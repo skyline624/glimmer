@@ -77,6 +77,23 @@ static class Bench
             }
     }
 
+    /// <summary>Vitesse selon la profondeur du contexte, pour une seule conversation.</summary>
+    public static void Depth(Engine e, int most)
+    {
+        var s = e.Create(); var p = Prompt(s, most, 3); int done = 0;
+        foreach (int depth in new[] { 2048, 8192, 16384, 32768, 65536, 98304, 130048 }.Where(d => d <= most))
+        {
+            var clock = Stopwatch.StartNew(); int from = done;
+            for (; done < depth; done += Math.Min(Engine.MaxBatch, depth - done)) e.Forward(p.AsSpan(done, Math.Min(Engine.MaxBatch, depth - done)));
+            double fill = (depth - from) / clock.Elapsed.TotalSeconds;
+            for (int i = 0; i < 4; i++) { e.Forward([new(s, 1000, true)]); e.Rewind(s, depth); }
+            clock.Restart();
+            for (int i = 0; i < 24; i++) { e.Forward([new(s, 1000, true)]); e.Rewind(s, depth); }
+            Console.WriteLine($"contexte {depth,6} : préremplissage {fill,6:F0} jetons/s depuis {from}, décodage {24 / clock.Elapsed.TotalSeconds:F1} jetons/s, cache {(e.TotalUnits - e.FreeUnits) * (long)Layout.UnitBytes >> 20} Mio");
+        }
+        e.Release(s);
+    }
+
     /// <summary>Compare les découpages dans le modèle, en alternance, carte chaude : temps par matrice et total.</summary>
     public static void Tune(Engine e, int[] batches, double seconds)
     {

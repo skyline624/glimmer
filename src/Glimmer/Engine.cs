@@ -45,7 +45,7 @@ public sealed record EngineOptions
 /// quelconques, en préremplissage comme en décodage.</summary>
 public sealed unsafe class Engine : IDisposable
 {
-    public const int Width = 6656, Ffn = 19968, Layers = 52, Window = 2048, MaxBatch = Layout.MaxBatch, LogitRows = 64;
+    public const int Width = 6656, Ffn = 19968, Layers = 52, Window = 2048, MaxBatch = Layout.MaxBatch, LogitRows = 64, SplitBlocks = 82;
     readonly record struct Layer(Matrix Qkv, Matrix O, Matrix Up, Matrix Down, nint AttnNorm, nint AttnPost, nint FfnNorm, nint FfnPost, nint QNorm, nint KNorm, bool Local, int Class, int Inner);
 
     readonly Gguf file;
@@ -53,12 +53,12 @@ public sealed unsafe class Engine : IDisposable
     readonly Layer[] layers = new Layer[Layers];
     readonly Matrix output;
     readonly nint outputNorm;
-    readonly nint h, y, x, xs, ratios, sums, q, rows, identity, select, table, angles, top, pool;
+    readonly nint h, y, x, xs, ratios, sums, q, rows, identity, select, table, angles, top, pool, partial;
     readonly nint hostH, hostRows, hostSelect, hostTop, hostTable;
     readonly Dictionary<(int Width, int Tile), (Kernel Kernel, int Rows)> products = [];
     readonly Dictionary<(int, int, int, int), Kernel> compiled = [];
     readonly Kernel[] norms;
-    readonly Kernel swiglu, projectLocal, projectGlobal, attendLocal, attendGlobal, topKernel;
+    readonly Kernel swiglu, projectLocal, projectGlobal, attendLocal, attendGlobal, attendSplit, attendJoin, topKernel;
     readonly int tableStride, vocab, headPitch;
     readonly Stack<int> freeUnits = new();
     readonly int[] references;
@@ -112,6 +112,9 @@ public sealed unsafe class Engine : IDisposable
         projectGlobal = Gpu.Load(AttentionKernels.Project(false));
         attendLocal = Gpu.Load(AttentionKernels.Attend(true));
         attendGlobal = Gpu.Load(AttentionKernels.Attend(false));
+        attendSplit = Gpu.Load(AttentionKernels.Attend(false, split: true));
+        attendJoin = Gpu.Load(AttentionKernels.Join());
+        partial = Gpu.Alloc((long)SplitBlocks * AttentionKernels.PartBytes);
         topKernel = Gpu.Load(StateKernels.Top(vocab, headPitch, file.Number("muse-glimmer.logit_scale"), file.Number("muse-glimmer.final_logit_softcapping"), 64));
         foreach (int width in options.DraftPath == null ? new[] { Width, 4096, Ffn } : [Width, 4096, Ffn, 5 * Width])
         {
@@ -307,16 +310,16 @@ public sealed unsafe class Engine : IDisposable
     }
 
     const int MaxGraphs = 24;
-    readonly Dictionary<(int Tokens, bool Draft), (nint Graph, int Uses, long Last)> graphs = [];
+    readonly Dictionary<(int Tokens, bool Draft, int Parts), (nint Graph, int Uses, long Last)> graphs = [];
     long turn;
 
     /// <summary>Les couches ne dépendent que du nombre de jetons : une taille répétée est enregistrée comme graphe, ce qui
     /// supprime l'attente entre noyaux et le coût CPU des lancements. Chaque graphe occupe de la mémoire sur la carte,
     /// leur nombre est donc limité.</summary>
-    void Run(int n, int logits, bool draft)
+    void Run(int n, int logits, bool draft, int parts)
     {
-        if (Gpu.Profile != null || Override != null) { Body(n, draft); Head(n, logits, draft); return; }
-        var (graph, uses, _) = graphs.GetValueOrDefault((n, draft));
+        if (Gpu.Profile != null || Override != null) { Body(n, draft, parts); Head(n, logits, draft); return; }
+        var (graph, uses, _) = graphs.GetValueOrDefault((n, draft, parts));
         if (graph == 0 && ++uses >= 4)
         {
             if (graphs.Count(g => g.Value.Graph != 0) >= MaxGraphs)
@@ -325,14 +328,14 @@ public sealed unsafe class Engine : IDisposable
                 Gpu.FreeGraph(graphs[oldest].Graph);
                 graphs.Remove(oldest);
             }
-            graph = Gpu.Capture(() => Body(n, draft));
+            graph = Gpu.Capture(() => Body(n, draft, parts));
         }
-        graphs[(n, draft)] = (graph, uses, ++turn);
-        if (graph != 0) Gpu.LaunchGraph(graph); else Body(n, draft);
+        graphs[(n, draft, parts)] = (graph, uses, ++turn);
+        if (graph != 0) Gpu.LaunchGraph(graph); else Body(n, draft, parts);
         Head(n, logits, draft);
     }
 
-    void Body(int n, bool draft)
+    void Body(int n, bool draft, int parts)
     {
         Next(n, 0, 0, layers[0].AttnNorm, identity);
         for (int i = 0; i < Layers; i++)
@@ -342,7 +345,12 @@ public sealed unsafe class Engine : IDisposable
             nint pages = pool + l.Inner * Layout.LayerBytes(l.Local), map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
             Multiply(l.Qkv, n, AttentionKernels.Rows);
             Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
-            Gpu.Launch(l.Local ? attendLocal : attendGlobal, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
+            if (!l.Local && parts > 1)
+            {
+                Gpu.Launch(attendSplit, n * 2 * parts, q, pages, map, tableStride, rows, int.MaxValue, parts, partial);
+                Gpu.Launch(attendJoin, n * 2, partial, parts, y, x, xs, ratios, sums);
+            }
+            else Gpu.Launch(l.Local ? attendLocal : attendGlobal, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
             Multiply(l.O, n, Width);
             Next(n, n == 1 ? 1 : 2, l.AttnPost, l.FfnNorm, identity);
             Multiply(l.Up, n, 2 * Ffn);
@@ -399,7 +407,11 @@ public sealed unsafe class Engine : IDisposable
         dirty.Clear();
         Gpu.Upload(h, hostH, (long)n * Width * 4); Gpu.Upload(rows, hostRows, n * 8); Gpu.Upload(select, hostSelect, logits * 4);
 
-        Run(n, logits, Drafter?.Prepare(steps, (int*)hostRows) ?? false);
+        // Peu de jetons mais un long contexte : l'attention globale est répartie sur toute la carte.
+        int depth = 0;
+        for (int i = 0; i < n; i++) depth = Math.Max(depth, ((int*)hostRows)[2 * i + 1]);
+        int parts = Math.Clamp(Math.Min(SplitBlocks / (2 * n), depth / 2048), 1, 32);
+        Run(n, logits, Drafter?.Prepare(steps, (int*)hostRows) ?? false, parts);
         Gpu.Download(hostTop, top, (long)logits * StateKernels.CandidateStride);
         Gpu.Wait();
         for (int i = 0; i < n; i++) if (i + 1 == n || steps[i + 1].Sequence != steps[i].Sequence) Trim(steps[i].Sequence);

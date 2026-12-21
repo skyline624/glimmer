@@ -30,6 +30,9 @@ switch (args.FirstOrDefault())
     case "speculate":
         using (var engine = Load()) Bench.Speculate(engine, Option("--requests", "1,2,4,8,16").Split(',').Select(int.Parse).ToArray(), reference);
         return 0;
+    case "depth":
+        using (var engine = Load()) Bench.Depth(engine, int.Parse(Option("--context", "130048")));
+        return 0;
     case "peak": Peak.Run(); return 0;
     case "micro":
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();

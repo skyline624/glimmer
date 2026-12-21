@@ -260,15 +260,20 @@ public static class AttentionKernels
     /// <remarks>Mode brouillon (draft) : les 16 lignes sont quatre jetons d'un même bloc × quatre têtes Q ; elles voient toutes
     /// les positions [début, fin). Paramètres : q, pages de la couche, plages (emplacement, début, fin, -), sortie FP16
     /// [jeton][32 têtes × 128].</remarks>
-    public static KernelSource Attend(bool isLocal, bool draft = false)
+    /// <remarks>Mode réparti (split) : les positions d'un long contexte sont partagées entre `parts` blocs, réunis par Join.
+    /// Paramètres : q, pages, table, pas de table, lignes, fenêtre, parts, résultats partiels.</remarks>
+    public static KernelSource Attend(bool isLocal, bool draft = false, bool split = false)
     {
         var cache = new Cache(isLocal);
-        var a = new Asm(draft ? "attend_draft" : isLocal ? "attend_local" : "attend_global", 256);
+        var a = new Asm(draft ? "attend_draft" : split ? "attend_split" : isLocal ? "attend_local" : "attend_global", 256);
         string q = a.Ptr(), pages = a.Ptr(), table = "", tableStride = "", rows = "", y = "", x = "", xs = "", ratios = "", sums = "", window = "", output = "";
+        string parts = "", part = "";
         if (draft) { rows = a.Ptr(); output = a.Ptr(); }
+        else if (split) { table = a.Ptr(); tableStride = a.Int(); rows = a.Ptr(); window = a.Int(); parts = a.Int(); output = a.Ptr(); }
         else { table = a.Ptr(); tableStride = a.Int(); rows = a.Ptr(); y = a.Ptr(); x = a.Ptr(); xs = a.Ptr(); ratios = a.Ptr(); sums = a.Ptr(); window = a.Int(); }
         a.Shared("merge", 4 * 8192);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
+        if (split) { output = a.At(output, block, PartBytes); part = a.U("rem.u32", block, parts); block = a.U("div.u32", block, parts); }
         string c = a.And(lane, 3), r = a.Shr(lane, 2), t, head, slot = a.Reg("u32"), pos, end, low;
         if (draft)
         {
@@ -310,7 +315,9 @@ public static class AttentionKernels
                 a.Reduce("add.f32", qsum[i][g], 2, 1);
             }
 
-        a.Loop(a.U("add.u32", a.Shr(low, 4), warp), a.U("add.u32", a.Shr(pos, 4), 1), 8, step =>
+        string firstStep = a.U("add.u32", a.Shr(low, 4), warp);
+        if (split) firstStep = a.Mad(part, 8, firstStep);
+        a.Loop(firstStep, a.U("add.u32", a.Shr(pos, 4), 1), split ? a.Mul(parts, 8) : 8, step =>
         {
             string index = a.U("div.u32", step, stepsPerPage), page = draft ? DraftPage(a, pages, slot, index, head) : Page(a, cache, pages, table, index, head), inner = a.And(step, stepsPerPage - 1);
             string inside = a.At(page, inner, 16 * cache.KeyBytes), keys = a.At(inside, kLane, 1), values = a.At(inside, vLane, 1), scales = a.At(a.At(page, inner, 256), scaleLane, 1);
@@ -426,6 +433,7 @@ public static class AttentionKernels
         for (int k = 0; k < 2; k++)
         {
             for (int i = 0; i < 8; i++) a.Op($"fma.rn.f32 {total[k]}, {l8[i][k]}, {a.F("ex2.approx.f32", a.F("sub.f32", m8[i][k], top[k]))}, {total[k]}");
+            a.Op($"max.f32 {total[k]}, {total[k]}, {Hex(1e-30)}"); // aucune position visible : résultat nul
             weight[k] = a.F("div.full.f32", a.F("ex2.approx.f32", a.F("sub.f32", max[k], top[k])), total[k]);
         }
         foreach (var f in acc) for (int i = 0; i < 4; i++) a.Op($"mul.f32 {f[i]}, {f[i]}, {weight[i / 2]}");
@@ -466,6 +474,19 @@ public static class AttentionKernels
             a.Mark(stop);
             return a.Build();
         }
+        if (split)
+        {
+            string stop = a.Label();
+            a.Branch(stop, a.P("setp.ne.u32", warp, 0));
+            string target = a.At(output, a.Mad(r, Dim, a.Mul(c, 2)), 4), summary = a.At(output, r, 4);
+            for (int i = 0; i < 2; i++)
+            {
+                for (int j = 0; j < 16; j++) a.Op($"st.global.v2.f32 [{target}+{i * 8 * Dim * 4 + j * 32}], {{{acc[j][2 * i]}, {acc[j][2 * i + 1]}}}");
+                a.Op($"st.global.f32 [{summary}+{8192 + i * 32}], {top[i]}"); a.Op($"st.global.f32 [{summary}+{8256 + i * 32}], {total[i]}");
+            }
+            a.Mark(stop);
+            return a.Build();
+        }
         // Le warp 0 dépose les 16×128 valeurs, puis chaque warp quantifie un groupe (deux têtes) après la porte.
         a.Branch(finish, a.P("setp.ne.u32", warp, 0));
         for (int j = 0; j < 16; j++)
@@ -477,17 +498,55 @@ public static class AttentionKernels
         a.Mark(finish);
         a.Barrier();
         string firstColumn = a.Mad(warp, 256, a.Mad(a.And(lane, 7), 32, a.Mul(a.Shr(lane, 3), 4)));
-        string from = a.U("add.u32", buffer, a.Mul(firstColumn, 4)), gate = a.At(a.At(y, t, Rows * 2), a.U("add.u32", a.Mad(head, 2048, RowGate), firstColumn), 2);
+        string from = a.U("add.u32", buffer, a.Mul(firstColumn, 4));
         var z = a.Regs("f32", 8);
         for (int i = 0; i < 2; i++) a.Op($"ld.shared.v4.f32 {Set(z[(i * 4)..(i * 4 + 4)])}, [{from}+{i * 64}]");
+        Gate(a, z, firstColumn, tid, lane, warp, t, head, y, x, xs, ratios, sums, "merge");
+        return a.Build();
+    }
+
+    /// <summary>Porte sigmoïde puis quantification : une tranche de la projection O par tête KV, un groupe (deux têtes Q) par warp.</summary>
+    static void Gate(Asm a, string[] z, string firstColumn, string tid, string lane, string warp, string t, string head, string y, string x, string xs, string ratios, string sums, string symbol)
+    {
+        string gate = a.At(a.At(y, t, Rows * 2), a.U("add.u32", a.Mad(head, 2048, RowGate), firstColumn), 2);
         string[] g8 = [.. StateKernels.Halves(a, gate, 0), .. StateKernels.Halves(a, gate, 32)];
         for (int i = 0; i < 8; i++) a.Op($"mul.f32 {z[i]}, {z[i]}, {StateKernels.Sigmoid(a, g8[i])}");
-        string peak = StateKernels.Peak(a);
+        string peak = StateKernels.Peak(a), group = a.Mad(head, 8, warp);
         StateKernels.Peak(a, peak, z);
-        StateKernels.BlockReduce(a, "max.f32", lane, warp, peak, "merge"); // une tranche de la projection O par tête KV
-        string group = a.Mad(head, 8, warp);
+        StateKernels.BlockReduce(a, "max.f32", lane, warp, peak, symbol);
         StateKernels.Scale(a, tid, peak, null, a.At(xs, head, Layout.ScaleBytes), t);
         StateKernels.Quantize(a, lane, z, peak, a.At(a.At(x, t, 4096), group, 256), a.At(ratios, group, Layout.RatioBytes), a.At(sums, head, Layout.SumBytes), t, warp);
+    }
+
+    /// <summary>Résultat partiel d'un bloc : 16 têtes × 128 valeurs FP32, puis maximum et masse de chaque tête.</summary>
+    public const int PartBytes = 8192 + 128;
+
+    /// <summary>Réunit les résultats partiels d'une attention répartie. Un bloc par (jeton, tête KV).
+    /// Paramètres : résultats partiels, parts, y (porte), x, échelles, ratios, sommes.</summary>
+    public static KernelSource Join()
+    {
+        var a = new Asm("attend_join", 256);
+        string from = a.Ptr(), parts = a.Int(), y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr();
+        a.Shared("partial", 32);
+        string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block(), t = a.Shr(block, 1), head = a.And(block, 1);
+        from = a.At(from, a.Mul(block, parts), PartBytes);
+        string column = a.Mad(warp, 256, a.Mad(a.And(lane, 7), 32, a.Mul(a.Shr(lane, 3), 4))), query = a.Shr(column, 7);
+        string max = a.F("mov.f32", Hex(-2e30)), mass = a.F("mov.f32", Hex(0));
+        string[] Summary(string p) { var v = a.Regs("f32", 2); string s = a.At(a.At(from, p, PartBytes), query, 4); a.Op($"ld.global.f32 {v[0]}, [{s}+8192]"); a.Op($"ld.global.f32 {v[1]}, [{s}+8256]"); return v; }
+        a.Loop("0", parts, 1, p => a.Op($"max.f32 {max}, {max}, {Summary(p)[0]}"));
+        var z = a.Regs("f32", 8);
+        foreach (var f in z) a.Op($"mov.f32 {f}, {Hex(0)}");
+        a.Loop("0", parts, 1, p =>
+        {
+            var v = Summary(p); string w = a.F("mul.f32", v[1], a.F("ex2.approx.f32", a.F("sub.f32", v[0], max))), s = a.At(a.At(from, p, PartBytes), column, 4);
+            a.Op($"add.f32 {mass}, {mass}, {w}");
+            var o = a.Regs("f32", 8);
+            a.Op($"ld.global.v4.f32 {Set(o[..4])}, [{s}]"); a.Op($"ld.global.v4.f32 {Set(o[4..])}, [{s}+64]");
+            for (int i = 0; i < 8; i++) a.Op($"fma.rn.f32 {z[i]}, {o[i]}, {w}, {z[i]}");
+        });
+        string inverse = a.F("rcp.approx.f32", mass);
+        foreach (var f in z) a.Op($"mul.f32 {f}, {f}, {inverse}");
+        Gate(a, z, column, tid, lane, warp, t, head, y, x, xs, ratios, sums, "partial");
         return a.Build();
     }
 }
