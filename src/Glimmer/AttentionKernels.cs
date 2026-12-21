@@ -16,12 +16,53 @@ public static class AttentionKernels
         return a.B("mov.b32", $"{{{h0}, {h1}}}");
     }
 
-    /// <summary>Adresse de la page contenant `position` (u32) : base de la couche + table[position/64]·unité + tête·32 Kio.</summary>
-    static string Page(Asm a, string pages, string table, string page, string head)
+    /// <summary>Format du cache d'une classe de couches. Un code q devient un FP16 exact (Bias + q) en plaçant ses bits dans
+    /// la mantisse : deux instructions pour deux valeurs ; échelle et décalage sont appliqués aux résultats des mma.</summary>
+    readonly record struct Cache(bool Local)
+    {
+        public int Bits => Local ? Layout.LocalBits : Layout.GlobalBits;
+        public int Positions => Local ? Layout.LocalPage : Layout.GlobalPage;
+        public int Fragments => 16 / Bits; // paires FP16 par mot
+        public int Bias => Bits == 4 ? 16 : 256;
+        int Shift => Bits == 4 ? 6 : 2; // position du bit de poids 1 dans la mantisse FP16 de Bias
+        public int KeyBytes => 16 * Bits; // par position
+        public int Values => Positions * KeyBytes;
+        public int KeyScales => 2 * Values;
+        public int ValueScales => KeyScales + Positions * 16;
+        public string Expand(Asm a, string word, int index)
+        {
+            int shift = Shift - index * Bits;
+            string v = shift == 0 ? word : a.B(shift > 0 ? "shl.b32" : "shr.b32", word, Math.Abs(shift));
+            uint mask = (uint)((1 << Bits) - 1) << Shift, one = BitConverter.HalfToUInt16Bits((Half)Bias);
+            return a.B("or.b32", a.B("and.b32", v, $"0x{mask | mask << 16:X8}"), $"0x{one | one << 16:X8}");
+        }
+    }
+
+    /// <summary>Adresse de la page d'une tête : base de la couche + table[page]·unité + tête.</summary>
+    static string Page(Asm a, Cache cache, string pages, string table, string page, string head)
     {
         string index = a.Reg("u32");
         a.Op($"ld.global.u32 {index}, [{a.At(table, page, 4)}]");
-        return a.L("add.u64", a.At(pages, index, Layout.UnitBytes), a.L("mul.wide.u32", head, Layout.PageHeadBytes));
+        return a.L("add.u64", a.At(pages, index, Layout.UnitBytes), a.L("mul.wide.u32", head, Layout.HeadBytes(cache.Bits, cache.Positions)));
+    }
+
+    /// <summary>Quantifie les valeurs v d'une voie avec le groupe de 32 formé par ses voisines, écrit (s, o) et rend les codes.</summary>
+    static string[] Encode(Asm a, Cache cache, string[] v, int[] neighbours, string first, string scales)
+    {
+        string low = a.F("mov.f32", v[0]), high = a.F("mov.f32", v[0]);
+        foreach (var f in v.Skip(1)) { a.Op($"min.f32 {low}, {low}, {f}"); a.Op($"max.f32 {high}, {high}, {f}"); }
+        a.Reduce("min.f32", low, neighbours); a.Reduce("max.f32", high, neighbours);
+        int top = (1 << cache.Bits) - 1;
+        string span = a.F("mul.f32", a.F("sub.f32", high, low), Hex(1.0 / top)), hs = a.H("cvt.rn.f16.f32", a.F("max.f32", span, Hex(Math.Pow(2, -24))));
+        string scale = a.F("cvt.f32.f16", hs), inverse = a.F("rcp.approx.f32", scale), ho = a.H("cvt.rn.f16.f32", a.F("mul.f32", low, inverse)), offset = a.F("cvt.f32.f16", ho);
+        a.If(first, () => a.Op($"st.global.v2.b16 [{scales}], {{{hs}, {ho}}}"));
+        return v.Select(f =>
+        {
+            string q = a.Reg("s32");
+            a.Op($"cvt.rni.s32.f32 {q}, {a.F("sub.f32", a.F("mul.f32", f, inverse), offset)}");
+            a.Op($"max.s32 {q}, {q}, 0"); a.Op($"min.s32 {q}, {q}, {top}");
+            return q;
+        }).ToArray();
     }
 
     /// <summary>Normes Q/K, RoPE (couches locales) et écriture de K et V dans le cache. Un bloc par (jeton, tête KV).
@@ -29,6 +70,7 @@ public static class AttentionKernels
     /// lignes (emplacement, position), table cos/sin.</summary>
     public static KernelSource Project(bool rope)
     {
+        var cache = new Cache(rope);
         var a = new Asm(rope ? "project_local" : "project_global", 256);
         string y = a.Ptr(), qw = a.Ptr(), kw = a.Ptr(), q = a.Ptr(), pages = a.Ptr(), table = a.Ptr(), tableStride = a.Int(), rows = a.Ptr(), angles = a.Ptr();
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
@@ -82,31 +124,68 @@ public static class AttentionKernels
                 a.Op($"st.global.b32 [{a.At(q, word, 4)}], {Pack(a, v[2 * i], v[2 * i + 1])}");
             }
         }
-        string page = Page(a, pages, table, a.Shr(pos, 6), head), local = a.And(pos, 63);
+        string page = Page(a, cache, pages, table, a.U("div.u32", pos, cache.Positions), head), local = a.And(pos, cache.Positions - 1);
         string end = a.Label(), notK = a.Label();
         a.Branch(notK, a.P("setp.ne.u32", warp, 0));
+        a.Branch(end, a.P("setp.ge.u32", lane, 16));
         {
-            var v = Vector(a.Mad(head, Dim, RowK));
-            Normalize(v, kw);
-            for (int i = 0; i < 2; i++)
+            // Voie = groupe·4 + c : huit dimensions 32·groupe + 8·i + 2·c + {0, 1}, qui remplissent des mots entiers.
+            string c = a.And(lane, 3), group = a.Shr(lane, 2), start = a.Mad(group, 32, a.Mul(c, 2)), from = a.U("add.u32", a.Mad(head, Dim, RowK), start);
+            var v = new string[8]; var w = a.Regs("f32", 8); string sum = a.F("mov.f32", Hex(0));
+            string at = a.At(y, from, 2), weights = a.At(kw, start, 4), angle = rope ? a.At(a.At(angles, pos, Dim * 4), start, 4) : "";
+            var turn = a.Regs("f32", 8);
+            for (int i = 0; i < 4; i++)
             {
-                string dim = a.U("add.u32", d, 2 * i), c = a.And(a.Shr(dim, 1), 3);
-                string word = a.Mad(c, 16, a.Mad(a.Shr(dim, 4), 2, a.And(a.Shr(dim, 3), 1)));
-                a.Op($"st.global.b32 [{a.At(a.At(page, local, 256), word, 4)}], {Pack(a, v[2 * i], v[2 * i + 1])}");
+                var h = a.Regs("b16", 2);
+                a.Op($"ld.global.v2.b16 {Set(h)}, [{at}+{i * 16}]"); a.Op($"ld.global.v2.f32 {Set(w[(2 * i)..(2 * i + 2)])}, [{weights}+{i * 32}]");
+                if (rope) a.Op($"ld.global.v2.f32 {Set(turn[(2 * i)..(2 * i + 2)])}, [{angle}+{i * 32}]");
+                for (int j = 0; j < 2; j++) { v[2 * i + j] = a.F("cvt.f32.f16", h[j]); a.Op($"fma.rn.f32 {sum}, {v[2 * i + j]}, {v[2 * i + j]}, {sum}"); }
+            }
+            // Somme sur les 16 premières voies seulement (les autres ont quitté le bloc).
+            foreach (int x in new[] { 8, 4, 2, 1 }) { string o = a.B("mov.b32", 0); a.Op($"shfl.sync.bfly.b32 {o}, {sum}, {x}, 31, 0x0000ffff"); a.Op($"add.f32 {sum}, {sum}, {o}"); }
+            string inverse = a.F("rsqrt.approx.f32", a.F("fma.rn.f32", sum, Hex(1.0 / Dim), Hex(1e-5)));
+            for (int i = 0; i < 4; i++)
+            {
+                string re = a.F("mul.f32", a.F("mul.f32", v[2 * i], inverse), w[2 * i]), im = a.F("mul.f32", a.F("mul.f32", v[2 * i + 1], inverse), w[2 * i + 1]);
+                if (rope)
+                {
+                    v[2 * i] = a.F("fma.rn.f32", a.F("neg.f32", im), turn[2 * i + 1], a.F("mul.f32", re, turn[2 * i]));
+                    v[2 * i + 1] = a.F("fma.rn.f32", im, turn[2 * i], a.F("mul.f32", re, turn[2 * i + 1]));
+                }
+                else { v[2 * i] = re; v[2 * i + 1] = im; }
+            }
+            a.Lanes = 0x0000ffff;
+            var codes = Encode(a, cache, v, [2, 1], a.P("setp.eq.u32", c, 0), a.At(page, a.Mad(local, 4, group), 4) + $"+{cache.KeyScales}");
+            a.Lanes = 0xffffffff;
+            // Paire i du groupe g = fragment 4·g + i ; mot = fragment / Fragments.
+            string words = a.At(a.At(page, local, cache.KeyBytes), a.Mad(c, 16 / cache.Fragments, a.Mul(group, 4 / cache.Fragments)), 4);
+            for (int m = 0; m < 4 / cache.Fragments; m++)
+            {
+                string word = a.U("mov.u32", 0);
+                for (int i = 0; i < cache.Fragments; i++)
+                    for (int j = 0; j < 2; j++) a.Op($"bfi.b32 {word}, {codes[2 * (m * cache.Fragments + i) + j]}, {word}, {i * cache.Bits + 16 * j}, {cache.Bits}");
+                a.Op($"st.global.b32 [{words}+{m * 4}], {word}");
             }
         }
         a.Branch(end);
         a.Mark(notK);
         a.Branch(end, a.P("setp.ne.u32", warp, 1));
         {
-            var v = Vector(a.Mad(head, Dim, RowV));
-            string basis = a.At(a.L("add.u64", page, 16384), a.Shr(local, 4), 4096);
-            string half = a.And(a.Shr(pos, 3), 1), pair = a.And(a.Shr(pos, 1), 3), odd = a.And(pos, 1);
-            for (int i = 0; i < 4; i++)
+            // Voie = groupe·8 + e : dimensions 32·groupe + 8·i + e. Chaque position remplit des demi-mots entiers.
+            string e = a.And(lane, 7), group = a.Shr(lane, 3), at = a.At(y, a.U("add.u32", a.Mad(head, Dim, RowV), a.Mad(group, 32, e)), 2);
+            var v = new string[4];
+            for (int i = 0; i < 4; i++) { string h = a.Reg("b16"); a.Op($"ld.global.b16 {h}, [{at}+{i * 16}]"); v[i] = a.F("cvt.f32.f16", h); }
+            var codes = Encode(a, cache, v, [4, 2, 1], a.P("setp.eq.u32", e, 0), a.At(page, a.Mad(local, 4, group), 4) + $"+{cache.ValueScales}");
+            string basis = a.At(a.L("add.u64", page, cache.Values), a.Shr(local, 4), 16 * cache.KeyBytes);
+            string voice = a.Mad(e, 4, a.And(a.Shr(pos, 1), 3)), half = a.And(a.Shr(pos, 3), 1), odd = a.And(pos, 1);
+            int perHalf = 16 / cache.Fragments;
+            for (int m = 0; m < 4 / cache.Fragments; m++)
             {
-                string dim = a.U("add.u32", d, i), voice = a.Mad(a.And(dim, 7), 4, pair);
-                string element = a.Mad(voice, 64, a.Mad(a.Shr(dim, 3), 4, a.Mad(half, 2, odd)));
-                a.Op($"st.global.b16 [{a.At(basis, element, 2)}], {a.H("cvt.rn.f16.f32", v[i])}");
+                string part = a.U("mov.u32", 0);
+                for (int i = 0; i < cache.Fragments; i++) a.Op($"bfi.b32 {part}, {codes[m * cache.Fragments + i]}, {part}, {i * cache.Bits}, {cache.Bits}");
+                string word = a.Mad(voice, 2 * perHalf, a.Mad(half, perHalf, a.Mad(group, 4 / cache.Fragments, m)));
+                string bits = a.H("cvt.u16.u32", part);
+                a.Op($"st.global.b16 [{a.At(basis, a.Mad(word, 2, odd), 2)}], {bits}");
             }
         }
         a.Mark(end);
@@ -116,9 +195,10 @@ public static class AttentionKernels
     /// <summary>Produit scalaire, softmax en ligne, combinaison des V, porte sigmoïde et quantification pour la projection O.
     /// Les huit warps se partagent les positions par tranches de 16 puis fusionnent leurs résultats partiels.
     /// Paramètres : q, pages de la couche, table, pas de table, lignes, y (porte), x, échelles, ratios, sommes, fenêtre (positions visibles).</summary>
-    public static KernelSource Attend()
+    public static KernelSource Attend(bool isLocal)
     {
-        var a = new Asm("attend", 256);
+        var cache = new Cache(isLocal);
+        var a = new Asm(isLocal ? "attend_local" : "attend_global", 256);
         string q = a.Ptr(), pages = a.Ptr(), table = a.Ptr(), tableStride = a.Int(), rows = a.Ptr(), y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), window = a.Int();
         a.Shared("merge", 4 * 8192);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
@@ -135,33 +215,70 @@ public static class AttentionKernels
         const double none = -1e30;
         string[] max = [a.F("mov.f32", Hex(none)), a.F("mov.f32", Hex(none))], mass = [a.F("mov.f32", Hex(0)), a.F("mov.f32", Hex(0))];
         string scale = Hex(1.4426950408889634 / Math.Sqrt(Dim)); // scores en log2
-        string kLane = a.Mad(r, 256, a.Mul(c, 64)), vLane = a.Mad(lane, 128, 16384);
+        int perVoice = 4 * cache.Bits, stepsPerPage = cache.Positions / 16; // octets de K par (position, c)
+        string kLane = a.Mad(r, cache.KeyBytes, a.Mul(c, perVoice)), vLane = a.Mad(lane, 2 * perVoice, cache.Values), scaleLane = a.Mul(c, 32);
+        // Somme de Q par groupe de 32 dimensions, pour le décalage des K ; correction des V par groupe.
+        var qsum = new[] { new string[4], new string[4] }; var fix = new[] { a.Regs("f32", 4), a.Regs("f32", 4) };
+        for (int i = 0; i < 2; i++)
+            for (int g = 0; g < 4; g++)
+            {
+                a.Op($"mov.f32 {fix[i][g]}, {Hex(0)}");
+                qsum[i][g] = a.F("mov.f32", Hex(0));
+                foreach (int f in new[] { 0, 2, 4, 6 })
+                {
+                    var h = a.Regs("b16", 2);
+                    a.Op($"mov.b32 {Set(h)}, {query[g * 8 + f + i]}");
+                    foreach (var v in h) a.Op($"add.f32 {qsum[i][g]}, {qsum[i][g]}, {a.F("cvt.f32.f16", v)}");
+                }
+                a.Reduce("add.f32", qsum[i][g], 2, 1);
+            }
 
         a.Loop(a.U("add.u32", a.Shr(low, 4), warp), a.U("add.u32", a.Shr(pos, 4), 1), 8, step =>
         {
-            string page = Page(a, pages, table, a.Shr(step, 2), head);
-            string inside = a.At(page, a.And(step, 3), 4096), keys = a.L("add.u64", inside, a.L("cvt.u64.u32", kLane)), values = a.L("add.u64", inside, a.L("cvt.u64.u32", vLane));
-            var k = a.Regs("b32", 32); var v = a.Regs("b32", 32);
+            string page = Page(a, cache, pages, table, a.U("div.u32", step, stepsPerPage), head), inner = a.And(step, stepsPerPage - 1);
+            string inside = a.At(page, inner, 16 * cache.KeyBytes), keys = a.At(inside, kLane, 1), values = a.At(inside, vLane, 1), scales = a.At(a.At(page, inner, 256), scaleLane, 1);
+            int half = perVoice / 4; // mots par demi-tranche de huit positions
+            var k = a.Regs("b32", 2 * half); var packed = a.Regs("b32", 2 * half);
             for (int h = 0; h < 2; h++)
-                for (int i = 0; i < 16; i += 4) a.Op($"ld.global.v4.b32 {Set(k[(h * 16 + i)..(h * 16 + i + 4)])}, [{keys}+{h * 2048 + i * 4}]");
-            for (int i = 0; i < 32; i += 4) a.Op($"ld.global.v4.b32 {Set(v[i..(i + 4)])}, [{values}+{i * 4}]");
+                for (int i = 0; i < half; i += 4) a.Op($"ld.global.v4.b32 {Set(k[(h * half + i)..(h * half + i + 4)])}, [{keys}+{h * 8 * cache.KeyBytes + i * 4}]");
+            for (int i = 0; i < 2 * half; i += 4) a.Op($"ld.global.v4.b32 {Set(packed[i..(i + 4)])}, [{values}+{i * 4}]");
             var s = new[] { a.Regs("f32", 4), a.Regs("f32", 4) };
             string first = a.Mad(step, 16, a.Mul(c, 2));
+            // (échelle, décalage) par [moitié][position paire/impaire][groupe] ; nuls hors de la zone visible.
+            var vs = new string[2, 2, 4]; var vo = new string[2, 2, 4];
             for (int h = 0; h < 2; h++)
             {
                 foreach (var f in s[h]) a.Op($"mov.f32 {f}, {Hex(0)}");
-                for (int j = 0; j < 8; j++)
-                    a.Op($"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {Set(s[h])}, {Set(query[(j * 4)..(j * 4 + 4)])}, {Set(k[(h * 16 + j * 2)..(h * 16 + j * 2 + 2)])}, {Set(s[h])}");
+                string[] masked = new string[2]; var ks = new string[2, 4]; var ko = new string[2, 4];
                 for (int o = 0; o < 2; o++)
                 {
-                    string p = a.U("add.u32", first, h * 8 + o), masked = a.P("setp.lt.u32", p, low);
-                    a.Op($"setp.ge.or.u32 {masked}, {p}, {end}, {masked}");
+                    string p = a.U("add.u32", first, h * 8 + o);
+                    masked[o] = a.P("setp.lt.u32", p, low);
+                    a.Op($"setp.ge.or.u32 {masked[o]}, {p}, {end}, {masked[o]}");
+                    var pk = StateKernels.Halves(a, scales, cache.KeyScales + (h * 8 + o) * 16, 8); var pv = StateKernels.Halves(a, scales, cache.ValueScales + (h * 8 + o) * 16, 8);
+                    for (int g = 0; g < 4; g++)
+                    {
+                        ks[o, g] = pk[2 * g]; ko[o, g] = a.F("sub.f32", pk[2 * g + 1], Hex(cache.Bias));
+                        vs[h, o, g] = a.F("selp.f32", Hex(0), pv[2 * g], masked[o]); vo[h, o, g] = a.F("selp.f32", Hex(0), a.F("sub.f32", pv[2 * g + 1], Hex(cache.Bias)), masked[o]);
+                    }
+                }
+                for (int g = 0; g < 4; g++)
+                {
+                    var part = a.Regs("f32", 4);
+                    foreach (var f in part) a.Op($"mov.f32 {f}, {Hex(0)}");
+                    for (int j = 2 * g; j < 2 * g + 2; j++)
+                    {
+                        string[] pair = Enumerable.Range(2 * j, 2).Select(f => cache.Expand(a, k[h * half + f / cache.Fragments], f % cache.Fragments)).ToArray();
+                        a.Op($"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {Set(part)}, {Set(query[(j * 4)..(j * 4 + 4)])}, {Set(pair)}, {Set(part)}");
+                    }
+                    for (int i = 0; i < 4; i++) a.Op($"fma.rn.f32 {s[h][i]}, {a.F("fma.rn.f32", ko[i % 2, g], qsum[i / 2][g], part[i])}, {ks[i % 2, g]}, {s[h][i]}");
+                }
+                for (int o = 0; o < 2; o++)
                     foreach (int i in new[] { o, o + 2 })
                     {
                         a.Op($"mul.f32 {s[h][i]}, {s[h][i]}, {scale}");
-                        a.Op($"selp.f32 {s[h][i]}, {Hex(2 * none)}, {s[h][i]}, {masked}");
+                        a.Op($"selp.f32 {s[h][i]}, {Hex(2 * none)}, {s[h][i]}, {masked[o]}");
                     }
-                }
             }
             var probability = new[] { a.Regs("f32", 4), a.Regs("f32", 4) };
             var decay = new string[2];
@@ -188,12 +305,32 @@ public static class AttentionKernels
             a.Op($"vote.sync.all.pred {all}, {steady}, 0xffffffff");
             a.Branch(skip, all);
             foreach (var f in acc) for (int i = 0; i < 4; i++) a.Op($"mul.f32 {f[i]}, {f[i]}, {decay[i / 2]}");
+            for (int i = 0; i < 2; i++) foreach (var f in fix[i]) a.Op($"mul.f32 {f}, {f}, {decay[i]}");
             a.Mark(skip);
-            string[] pf = [Pack(a, probability[0][0], probability[0][1]), Pack(a, probability[0][2], probability[0][3]), Pack(a, probability[1][0], probability[1][1]), Pack(a, probability[1][2], probability[1][3])];
-            for (int j = 0; j < 16; j++)
-                a.Op($"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {Set(acc[j])}, {Set(pf)}, {Set(v[(j * 2)..(j * 2 + 2)])}, {Set(acc[j])}");
+            for (int g = 0; g < 4; g++)
+            {
+                var pf = new string[4];
+                for (int h = 0; h < 2; h++)
+                    for (int i = 0; i < 2; i++)
+                    {
+                        string p0 = a.F("mul.f32", probability[h][2 * i], vs[h, 0, g]), p1 = a.F("mul.f32", probability[h][2 * i + 1], vs[h, 1, g]);
+                        a.Op($"fma.rn.f32 {fix[i][g]}, {p0}, {vo[h, 0, g]}, {fix[i][g]}"); a.Op($"fma.rn.f32 {fix[i][g]}, {p1}, {vo[h, 1, g]}, {fix[i][g]}");
+                        pf[2 * h + i] = Pack(a, p0, p1);
+                    }
+                for (int j = 4 * g; j < 4 * g + 4; j++)
+                {
+                    string[] pair = Enumerable.Range(0, 2).Select(h => cache.Expand(a, packed[h * half + j / cache.Fragments], j % cache.Fragments)).ToArray();
+                    a.Op($"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {Set(acc[j])}, {Set(pf)}, {Set(pair)}, {Set(acc[j])}");
+                }
+            }
         });
 
+        for (int i = 0; i < 2; i++)
+            for (int g = 0; g < 4; g++)
+            {
+                a.Reduce("add.f32", fix[i][g], 2, 1);
+                for (int j = 4 * g; j < 4 * g + 4; j++) for (int o = 0; o < 2; o++) a.Op($"add.f32 {acc[j][2 * i + o]}, {acc[j][2 * i + o]}, {fix[i][g]}");
+            }
         // Fusion : maximum et masse globaux par tête, puis trois tours d'additions par paires de warps.
         string buffer = a.U("mov.u32", "merge");
         a.Barrier();

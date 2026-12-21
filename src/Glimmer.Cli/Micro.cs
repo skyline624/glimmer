@@ -83,7 +83,7 @@ static class Latency
         nint big = gpu.Alloc(1L << 30); gpu.Fill(big, 0, 1L << 28);
         var norm = gpu.Load(StateKernels.Norm(6656, 3, 1e-5f)); var silu = gpu.Load(StateKernels.Swiglu(19968)); var vector = gpu.Load(ProductKernels.Vector(4096, 8)); var project = gpu.Load(AttentionKernels.Project(true));
         var matrix = gpu.Load(ProductKernels.Matrix(6656, 32, 16, 1));
-        var attend = gpu.Load(AttentionKernels.Attend());
+        var attend = gpu.Load(AttentionKernels.Attend(true));
         nint p = big, o = big + (256 << 20); nint a = gpu.NewEvent(true), b = gpu.NewEvent(true);
         void Matrix() => gpu.Launch(matrix, 1, p, p, p, p, p, p, p, p + (512 << 20), 6656, 1, 256);
         var n0 = gpu.Load(StateKernels.Norm(6656, 0, 1e-5f)); var n1 = gpu.Load(StateKernels.Norm(6656, 1, 1e-5f));

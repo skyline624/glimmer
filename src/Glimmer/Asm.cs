@@ -58,13 +58,16 @@ public sealed class Asm(string name, int threads)
     public string Block() => U("mov.u32", "%ctaid.x");
     public static string Hex(double v) => $"0f{BitConverter.SingleToUInt32Bits((float)v):X8}";
     public static string Set(IEnumerable<string> r) => "{" + string.Join(", ", r) + "}";
+    /// <summary>Voies actives lors des échanges (toutes par défaut).</summary>
+    public uint Lanes { get; set; } = 0xffffffff;
+
     /// <summary>Réduction dans le warp par échanges papillon ; op = add.f32, max.f32, add.u32…</summary>
     public void Reduce(string op, string r, params int[] lanes)
     {
         foreach (int x in lanes.Length > 0 ? lanes : [16, 8, 4, 2, 1])
         {
             var t = Reg("b32");
-            Op($"shfl.sync.bfly.b32 {t}, {r}, {x}, 31, 0xffffffff");
+            Op($"shfl.sync.bfly.b32 {t}, {r}, {x}, 31, 0x{Lanes:x8}");
             Op($"{op} {r}, {r}, {t}");
         }
     }

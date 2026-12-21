@@ -42,7 +42,7 @@ public sealed unsafe class Engine : IDisposable
     readonly Dictionary<(int Width, int Tile), (Kernel Kernel, int Rows)> products = [];
     readonly Dictionary<(int, int, int, int), Kernel> compiled = [];
     readonly Kernel[] norms;
-    readonly Kernel swiglu, projectLocal, projectGlobal, attend, topKernel;
+    readonly Kernel swiglu, projectLocal, projectGlobal, attendLocal, attendGlobal, topKernel;
     readonly int tableStride, vocab, headPitch;
     readonly Stack<int> freeUnits = new();
     readonly int[] references;
@@ -87,7 +87,8 @@ public sealed unsafe class Engine : IDisposable
         swiglu = Gpu.Load(StateKernels.Swiglu(Ffn));
         projectLocal = Gpu.Load(AttentionKernels.Project(true));
         projectGlobal = Gpu.Load(AttentionKernels.Project(false));
-        attend = Gpu.Load(AttentionKernels.Attend());
+        attendLocal = Gpu.Load(AttentionKernels.Attend(true));
+        attendGlobal = Gpu.Load(AttentionKernels.Attend(false));
         topKernel = Gpu.Load(StateKernels.Top(vocab, headPitch, file.Number("muse-glimmer.logit_scale"), file.Number("muse-glimmer.final_logit_softcapping"), 64));
         foreach (int width in new[] { Width, 4096, Ffn })
         {
@@ -106,7 +107,7 @@ public sealed unsafe class Engine : IDisposable
         identity = Gpu.Alloc(MaxBatch * 4); Gpu.Upload<int>(identity, Enumerable.Range(0, MaxBatch).ToArray());
         select = Gpu.Alloc(MaxBatch * 4); hostSelect = Gpu.AllocHost(MaxBatch * 4);
         top = Gpu.Alloc((long)MaxBatch * StateKernels.CandidateStride); hostTop = Gpu.AllocHost((long)MaxBatch * StateKernels.CandidateStride);
-        tableStride = (options.MaxContext + 63) / 64;
+        tableStride = (options.MaxContext + Layout.LocalPage - 1) / Layout.LocalPage;
         table = Gpu.Alloc(4L * options.Slots * tableStride * 4); hostTable = Gpu.AllocHost(4L * options.Slots * tableStride * 4);
         angles = Gpu.Alloc((long)options.MaxContext * 128 * 4);
         Gpu.Upload<float>(angles, Angles(options.MaxContext, file.Number("muse-glimmer.rope.freq_base_swa")));
@@ -150,13 +151,14 @@ public sealed unsafe class Engine : IDisposable
     void Drop(int unit) { if (unit >= 0 && --references[unit] == 0) freeUnits.Push(unit); }
 
     /// <summary>Unités à réserver pour ajouter `count` jetons.</summary>
-    public int UnitsNeeded(Sequence s, int count) => 4 * ((s.Length + count + 63) / 64 - s.Units[0].Count);
+    public int UnitsNeeded(Sequence s, int count) => Enumerable.Range(0, 4).Sum(c => (s.Length + count + Positions(c) - 1) / Positions(c) - s.Units[c].Count);
+    static int Positions(int unitClass) => unitClass == 0 ? Layout.GlobalPage : Layout.LocalPage;
 
     void Reserve(Sequence s, int length)
     {
         if (length > Options.MaxContext) throw new InvalidOperationException("Contexte maximal dépassé.");
         for (int c = 0; c < 4; c++)
-            while (s.Units[c].Count * 64 < length)
+            while (s.Units[c].Count * Positions(c) < length)
             {
                 if (!freeUnits.TryPop(out int unit)) throw new InvalidOperationException("Cache d'attention plein.");
                 references[unit] = 1;
@@ -169,7 +171,7 @@ public sealed unsafe class Engine : IDisposable
     /// <summary>Rend les pages locales sorties de la fenêtre.</summary>
     void Trim(Sequence s)
     {
-        int gone = Math.Max(0, s.Length + 1 - Window) / 64;
+        int gone = Math.Max(0, s.Length + 1 - Window) / Layout.LocalPage;
         for (int c = 1; c < 4; c++)
             for (int p = gone - 1; p >= 0 && s.Units[c][p] >= 0; p--) { Drop(s.Units[c][p]); s.Units[c][p] = -1; }
     }
@@ -245,10 +247,10 @@ public sealed unsafe class Engine : IDisposable
         for (int i = 0; i < Layers; i++)
         {
             var l = layers[i];
-            nint pages = pool + l.Inner * Layout.PageLayerBytes, map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
+            nint pages = pool + l.Inner * Layout.LayerBytes(l.Local), map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
             Multiply(l.Qkv, n, AttentionKernels.Rows);
             Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
-            Gpu.Launch(attend, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
+            Gpu.Launch(l.Local ? attendLocal : attendGlobal, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
             Multiply(l.O, n, Width);
             Next(n, n == 1 ? 1 : 2, l.AttnPost, l.FfnNorm, identity);
             Multiply(l.Up, n, 2 * Ffn);

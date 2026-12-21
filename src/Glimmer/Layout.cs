@@ -27,8 +27,13 @@ public static class Layout
     /// <summary>Octet de somme[jeton, groupe] dans une tranche.</summary>
     public static int Sum(int t, int g) => t / 8 * 512 + (t % 8 * 4 + g % 8 / 2) * 16 + (g / 16 * 2 + g % 16 / 8) * 4 + (g & 1) * 2;
 
-    // Cache d'attention : pages de 64 positions, 64 Kio par couche (deux têtes KV, K puis V en FP16).
-    public const int PagePositions = 64, PageHeadBytes = 32768, PageLayerBytes = 65536;
-    /// <summary>Une unité couvre 64 positions de 13 couches : les 52 couches forment quatre classes (13 globales, 3×13 locales).</summary>
-    public const int UnitLayers = 13, UnitBytes = UnitLayers * PageLayerBytes;
+    // Cache d'attention quantifié par groupes de 32 dimensions (échelle s et décalage o FP16) : valeur = (q + o)·s.
+    // Couches globales : 4 bits, comme dans l'entraînement de Muse. Couches locales : 8 bits.
+    // Page d'une couche : deux têtes KV, chacune K, V, puis échelles de K et de V ([position][groupe](s, o)).
+    public const int GlobalBits = 4, LocalBits = 8, GlobalPage = 128, LocalPage = 64;
+    public static int HeadBytes(int bits, int positions) => positions * (2 * 16 * bits + 2 * 16);
+    public static int LayerBytes(bool local) => 2 * (local ? HeadBytes(LocalBits, LocalPage) : HeadBytes(GlobalBits, GlobalPage));
+    /// <summary>Une unité mémoire couvre une page de 13 couches : une classe globale et trois classes locales.</summary>
+    public const int UnitLayers = 13;
+    public static readonly int UnitBytes = UnitLayers * Math.Max(LayerBytes(true), LayerBytes(false));
 }
