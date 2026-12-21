@@ -22,54 +22,53 @@ public static class ProductKernels
     }
 
     /// <summary>Un seul vecteur : un warp par tuile de 16 lignes, dp4a. Limité par la bande passante de la carte.
-    /// Paramètres : poids, s, m, x, échelles, ratios, sommes, sortie, lignes. Un bloc par (paquet de lignes, tranche).</summary>
+    /// Paramètres : poids, s, m, x, échelles, ratios, sommes, sortie (FP16, sans tranches). Un bloc par paquet de lignes.</summary>
     public static KernelSource Vector(int width, int warps)
     {
         int slabs = Layout.Slabs(width), all = width / Layout.Group, groups = all / slabs;
         var a = new Asm($"gemv_{width}_{warps}", warps * 32);
-        string w = a.Ptr(), sc = a.Ptr(), zero = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), y = a.Ptr(), rows = a.Int();
-        string tid = a.Tid(), lane = a.And(tid, 31), c = a.And(lane, 3), r = a.Shr(lane, 2);
-        string block = a.Block(), slab = a.U("rem.u32", block, slabs), tile = a.Mad(a.U("div.u32", block, slabs), warps, a.Shr(tid, 5));
-        string column = a.Mul(slab, groups);
-        w = a.At(a.At(a.At(w, tile, all * Layout.TileBytes), column, Layout.TileBytes), lane, 64);
-        sc = a.At(a.At(a.At(sc, tile, all * Layout.TileScaleBytes), column, Layout.TileScaleBytes), r, 4);
-        zero = a.At(a.At(zero, a.Mad(tile, slabs, slab), Layout.TileZeroBytes), lane, 32);
-        x = a.At(a.At(x, column, 256), c, 64);
-        sums = a.At(a.At(sums, slab, Layout.SumBytes), lane, 16); ratios = a.At(ratios, column, Layout.RatioBytes);
-        string[] f = [a.F("mov.f32", Hex(0)), a.F("mov.f32", Hex(0))];
+        string w = a.Ptr(), sc = a.Ptr(), zero = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), y = a.Ptr();
+        string tid = a.Tid(), lane = a.And(tid, 31), c = a.And(lane, 3), r = a.Shr(lane, 2), tile = a.Mad(a.Block(), warps, a.Shr(tid, 5));
+        w = a.At(a.At(w, tile, all * Layout.TileBytes), lane, 64);
+        sc = a.At(a.At(sc, tile, all * Layout.TileScaleBytes), r, 4);
+        zero = a.At(a.At(zero, tile, slabs * Layout.TileZeroBytes), lane, 32);
+        x = a.At(x, c, 64); sums = a.At(sums, lane, 16);
+        string[] total = [a.F("mov.f32", Hex(0)), a.F("mov.f32", Hex(0))];
         string mask = a.B("mov.b32", "0xF0F0F0F0");
         var next = Load4(a, "b32", "global", w, 0, 16); // lecture anticipée d'un groupe
-        for (int g = 0; g < groups; g++)
+        for (int slab = 0; slab < slabs; slab++)
         {
-            var q = next;
-            if (g + 1 < groups) next = Load4(a, "b32", "global", w, (g + 1) * Layout.TileBytes, 16);
-            var v = Load4(a, "b32", "global", x, g * 256, 16);
-            string[] d = a.Regs("s32", 2);
-            foreach (var i in d) a.Op($"mov.b32 {i}, 0");
-            for (int i = 0; i < 16; i++)
+            string[] f = [a.F("mov.f32", Hex(0)), a.F("mov.f32", Hex(0))];
+            for (int g = slab * groups; g < (slab + 1) * groups; g++)
             {
-                a.Op($"dp4a.s32.s32 {d[0]}, {a.B("and.b32", a.B("shl.b32", q[i], 4), mask)}, {v[i]}, {d[0]}");
-                a.Op($"dp4a.s32.s32 {d[1]}, {a.B("and.b32", q[i], mask)}, {v[i]}, {d[1]}");
+                var q = next;
+                if (g + 1 < all) next = Load4(a, "b32", "global", w, (g + 1) * Layout.TileBytes, 16);
+                var v = Load4(a, "b32", "global", x, g * 256, 16);
+                string[] d = a.Regs("s32", 2);
+                foreach (var i in d) a.Op($"mov.b32 {i}, 0");
+                for (int i = 0; i < 16; i++)
+                {
+                    a.Op($"dp4a.s32.s32 {d[0]}, {a.B("and.b32", a.B("shl.b32", q[i], 4), mask)}, {v[i]}, {d[0]}");
+                    a.Op($"dp4a.s32.s32 {d[1]}, {a.B("and.b32", q[i], mask)}, {v[i]}, {d[1]}");
+                }
+                var s = Scale(a, sc, g * Layout.TileScaleBytes);
+                string ratio = a.Reg("f32");
+                a.Op($"ld.global.f32 {ratio}, [{ratios}+{g * Layout.RatioBytes}]");
+                for (int k = 0; k < 2; k++) a.Op($"fma.rn.f32 {f[k]}, {a.F("mul.f32", a.F("cvt.rn.f32.s32", d[k]), ratio)}, {s[k]}, {f[k]}");
             }
-            var s = Scale(a, sc, g * Layout.TileScaleBytes);
-            string ratio = a.Reg("f32");
-            a.Op($"ld.global.f32 {ratio}, [{ratios}+{g * Layout.RatioBytes}]");
-            for (int k = 0; k < 2; k++) a.Op($"fma.rn.f32 {f[k]}, {a.F("mul.f32", a.F("cvt.rn.f32.s32", d[k]), ratio)}, {s[k]}, {f[k]}");
+            a.Reduce("add.f32", f[0], 2, 1); a.Reduce("add.f32", f[1], 2, 1);
+            var z = a.Regs("f32", 4);
+            foreach (var i in z) a.Op($"mov.f32 {i}, {Hex(0)}");
+            Zeros(a, zero, a.L("add.u64", sums, slab * Layout.SumBytes), groups, [z], slab * Layout.TileZeroBytes);
+            string scale = a.Reg("f32");
+            a.Op($"ld.global.f32 {scale}, [{xs}+{slab * Layout.ScaleBytes}]");
+            for (int k = 0; k < 2; k++) a.Op($"fma.rn.f32 {total[k]}, {a.F("sub.f32", f[k], z[2 * k])}, {scale}, {total[k]}");
         }
-        a.Reduce("add.f32", f[0], 2, 1); a.Reduce("add.f32", f[1], 2, 1);
-        var z = a.Regs("f32", 4);
-        foreach (var i in z) a.Op($"mov.f32 {i}, {Hex(0)}");
-        Zeros(a, zero, sums, groups, [z], 0);
-        string scale = a.Reg("f32");
-        a.Op($"ld.global.f32 {scale}, [{a.At(xs, slab, Layout.ScaleBytes)}]");
-        string dst = a.At(y, a.Mad(slab, rows, a.Mad(tile, 16, r)), 4);
+        string dst = a.At(y, a.Mad(tile, 16, r), 2);
+        string[] h = total.Select(v => a.H("cvt.rn.f16.f32", v)).ToArray();
         a.If(a.P("setp.eq.u32", c, 0), () => // la voie c=0 porte le jeton 0 (fragment C : colonnes 2c, 2c+1)
         {
-            for (int k = 0; k < 2; k++)
-            {
-                a.Op($"sub.f32 {f[k]}, {f[k]}, {z[2 * k]}"); a.Op($"mul.f32 {f[k]}, {f[k]}, {scale}");
-                a.Op($"st.global.f32 [{dst}+{k * 32}], {f[k]}");
-            }
+            for (int k = 0; k < 2; k++) a.Op($"st.global.b16 [{dst}+{k * 16}], {h[k]}");
         });
         return a.Build();
     }
@@ -203,9 +202,9 @@ public static class ProductKernels
                 for (int j = 0; j < 4; j++) { a.Op($"sub.f32 {acc[k][t][j]}, {acc[k][t][j]}, {z[t][j]}"); a.Op($"mul.f32 {acc[k][t][j]}, {acc[k][t][j]}, {v[j % 2]}"); }
                 for (int j = 0; j < 2; j++)
                 {
-                    string dst = a.At(y, a.Mad(a.U("add.u32", token, a.Mad(c, 2, 8 * t + j)), a.Mul(rows, slabs), row), 4);
-                    a.Op($"st.global.f32 [{dst}], {acc[k][t][j]}");
-                    a.Op($"st.global.f32 [{dst}+32], {acc[k][t][j + 2]}");
+                    string dst = a.At(y, a.Mad(a.U("add.u32", token, a.Mad(c, 2, 8 * t + j)), a.Mul(rows, slabs), row), 2);
+                    a.Op($"st.global.b16 [{dst}], {a.H("cvt.rn.f16.f32", acc[k][t][j])}");
+                    a.Op($"st.global.b16 [{dst}+16], {a.H("cvt.rn.f16.f32", acc[k][t][j + 2])}");
                 }
             }
         }

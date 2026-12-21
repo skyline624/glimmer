@@ -39,7 +39,8 @@ public sealed unsafe class Engine : IDisposable
     readonly nint outputNorm;
     readonly nint h, y, x, xs, ratios, sums, q, rows, identity, select, table, angles, top, pool;
     readonly nint hostH, hostRows, hostSelect, hostTop, hostTable;
-    readonly Dictionary<(int, int), Kernel> products = [];
+    readonly Dictionary<(int Width, int Tile), (Kernel Kernel, int Rows)> products = [];
+    readonly Dictionary<(int, int, int, int), Kernel> compiled = [];
     readonly Kernel[] norms;
     readonly Kernel swiglu, projectLocal, projectGlobal, attend, topKernel;
     readonly int tableStride, vocab, headPitch;
@@ -90,12 +91,12 @@ public sealed unsafe class Engine : IDisposable
         topKernel = Gpu.Load(StateKernels.Top(vocab, headPitch, file.Number("muse-glimmer.logit_scale"), file.Number("muse-glimmer.final_logit_softcapping"), 64));
         foreach (int width in new[] { Width, 4096, Ffn })
         {
-            products[(width, 1)] = Gpu.Load(ProductKernels.Vector(width, 8));
-            foreach (int n in new[] { 8, 16, 32, 64 }) products[(width, n)] = Gpu.Load(ProductKernels.Matrix(width, n, 8, 2));
+            products[(width, 1)] = (Gpu.Load(ProductKernels.Vector(width, 8)), 128);
+            foreach (int n in new[] { 8, 16, 32, 64 }) products[(width, n)] = Compiled(width, n, n >= 32 ? 16 : 8, n == 8 ? 2 : 1);
         }
 
         h = Gpu.Alloc((long)MaxBatch * Width * 4); hostH = Gpu.AllocHost((long)MaxBatch * Width * 4);
-        y = Gpu.Alloc((long)MaxBatch * Ffn * 8);
+        y = Gpu.Alloc((long)MaxBatch * Ffn * 4); // sorties FP16 : au plus deux fois Ffn lignes, ou LogitRows × vocabulaire
         x = Gpu.Alloc((long)MaxBatch * Ffn);
         xs = Gpu.Alloc(3 * Layout.ScaleBytes);
         ratios = Gpu.Alloc(Ffn / 256 * Layout.RatioBytes);
@@ -175,17 +176,29 @@ public sealed unsafe class Engine : IDisposable
 
     // ---- Calcul ------------------------------------------------------------------------------------------------
 
+    /// <summary>Réglage : impose un découpage des produits (jetons, warps, tuiles de lignes par warp).</summary>
+    public (int Tokens, int Warps, int Stack)? Override { get; set; }
+
+    (Kernel, int) Compiled(int width, int tokens, int warps, int stack)
+    {
+        if (!compiled.TryGetValue((width, tokens, warps, stack), out var k))
+            k = compiled[(width, tokens, warps, stack)] = Gpu.Load(ProductKernels.Matrix(width, tokens, warps, stack));
+        return (k, warps * stack * 16);
+    }
+
     /// <summary>Tuile de jetons la mieux remplie (réglages du microbanc : glimmer micro).</summary>
-    static int Tile(int n) => n == 1 ? 1 : n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 || n is > 64 and <= 96 ? 32 : 64;
+    static int Tile(int n) => n == 1 ? 1 : n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 64;
 
     /// <summary>y = matrice × activations, sous la forme [jeton][tranche][lignes] : les tranches restent à additionner.</summary>
     void Multiply(Matrix m, int tokens, int rows)
     {
-        int size = Tile(tokens), columns = (tokens + size - 1) / size, per = size == 1 ? 128 : 256;
-        var k = products[(m.Columns, size)];
-        int blocks = (m.Rows + per - 1) / per * Layout.Slabs(m.Columns);
-        if (size == 1) Gpu.Launch(k, blocks, m.Weights, m.Scales, m.Zeros, x, xs, ratios, sums, y, rows);
-        else Gpu.Launch(k, blocks * columns, m.Weights, m.Scales, m.Zeros, x, xs, ratios, sums, y, m.Columns, columns, rows);
+        int size = Tile(tokens);
+        var (k, per) = products[(m.Columns, size)];
+        if (Override is { } o && tokens > 1) { size = o.Tokens; (k, per) = Compiled(m.Columns, o.Tokens, o.Warps, o.Stack); }
+        int columns = (tokens + size - 1) / size;
+        int blocks = (m.Rows + per - 1) / per;
+        if (size == 1) Gpu.Launch(k, blocks, m.Weights, m.Scales, m.Zeros, x, xs, ratios, sums, y);
+        else Gpu.Launch(k, blocks * columns * Layout.Slabs(m.Columns), m.Weights, m.Scales, m.Zeros, x, xs, ratios, sums, y, m.Columns, columns, rows);
     }
 
     /// <summary>Ajoute la sortie y (somme de `slabs` tranches) au résidu, puis normalise et quantifie l'entrée suivante.</summary>
@@ -209,6 +222,56 @@ public sealed unsafe class Engine : IDisposable
         if (tokens.Length < 8) for (int i = 0; i < tokens.Length; i++) One(i); else Parallel.For(0, tokens.Length, One);
     }
 
+    readonly Dictionary<(int, int), (nint Graph, int Uses)> graphs = [];
+
+    /// <summary>Tous les noyaux d'une passe. Leurs paramètres ne dépendent que du nombre de jetons et de sorties : une forme
+    /// répétée est enregistrée comme graphe, ce qui supprime l'attente entre noyaux et le coût CPU des lancements.</summary>
+    void Run(int n, int logits)
+    {
+        if (Gpu.Profile != null || Override != null) { Enqueue(n, logits); return; }
+        var (graph, uses) = graphs.GetValueOrDefault((n, logits));
+        if (graph == 0 && ++uses >= 3)
+        {
+            if (graphs.Count >= 256) { foreach (var g in graphs.Values) if (g.Graph != 0) Gpu.FreeGraph(g.Graph); graphs.Clear(); }
+            graph = Gpu.Capture(() => Enqueue(n, logits));
+        }
+        graphs[(n, logits)] = (graph, uses);
+        if (graph != 0) Gpu.LaunchGraph(graph); else Enqueue(n, logits);
+    }
+
+    void Enqueue(int n, int logits)
+    {
+        Next(n, 0, 0, layers[0].AttnNorm, identity);
+        for (int i = 0; i < Layers; i++)
+        {
+            var l = layers[i];
+            nint pages = pool + l.Inner * Layout.PageLayerBytes, map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
+            Multiply(l.Qkv, n, AttentionKernels.Rows);
+            Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
+            Gpu.Launch(attend, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
+            Multiply(l.O, n, Width);
+            Next(n, n == 1 ? 1 : 2, l.AttnPost, l.FfnNorm, identity);
+            Multiply(l.Up, n, 2 * Ffn);
+            Gpu.Launch(swiglu, n * 3, y, x, xs, ratios, sums);
+            Multiply(l.Down, n, Width);
+            if (i + 1 < Layers) Next(n, n == 1 ? 1 : 3, l.FfnPost, layers[i + 1].AttnNorm, identity);
+            else if (logits > 0) Next(logits, n == 1 ? 1 : 3, l.FfnPost, outputNorm, select);
+        }
+        for (int first = 0; first < logits; first += LogitRows)
+        {
+            int count = Math.Min(LogitRows, logits - first);
+            if (first > 0) // les noyaux lisent toujours le début des activations
+            {
+                Gpu.Copy(x, x + first * Width, (long)count * Width);
+                Gpu.Copy(xs, xs + first * 4, count * 4);
+                for (int g = 0; g < Width / 256; g++) Gpu.Copy(ratios + g * Layout.RatioBytes, ratios + g * Layout.RatioBytes + first * 4, count * 4);
+                Gpu.Copy(sums, sums + first * 64, (count + 7) / 8 * 512);
+            }
+            Multiply(output, count, headPitch);
+            Gpu.Launch(topKernel, count, y, top + first * StateKernels.CandidateStride);
+        }
+    }
+
     /// <summary>Calcule un lot (au plus MaxBatch jetons, dans l'ordre pour chaque conversation) et renvoie les candidats
     /// des jetons marqués Logits, dans l'ordre du lot.</summary>
     public Candidates[] Forward(ReadOnlySpan<Step> steps)
@@ -228,35 +291,7 @@ public sealed unsafe class Engine : IDisposable
         dirty.Clear();
         Gpu.Upload(h, hostH, (long)n * Width * 4); Gpu.Upload(rows, hostRows, n * 8); Gpu.Upload(select, hostSelect, logits * 4);
 
-        Next(n, 0, 0, layers[0].AttnNorm, identity);
-        for (int i = 0; i < Layers; i++)
-        {
-            var l = layers[i];
-            nint pages = pool + l.Inner * Layout.PageLayerBytes, map = table + (nint)((long)l.Class * Options.Slots * tableStride * 4);
-            Multiply(l.Qkv, n, AttentionKernels.Rows);
-            Gpu.Launch(l.Local ? projectLocal : projectGlobal, n * 2, y, l.QNorm, l.KNorm, q, pages, map, tableStride, rows, angles);
-            Gpu.Launch(attend, n * 2, q, pages, map, tableStride, rows, y, x, xs, ratios, sums, l.Local ? Window : int.MaxValue);
-            Multiply(l.O, n, Width);
-            Next(n, 2, l.AttnPost, l.FfnNorm, identity);
-            Multiply(l.Up, n, 2 * Ffn);
-            Gpu.Launch(swiglu, n * 3, y, x, xs, ratios, sums);
-            Multiply(l.Down, n, Width);
-            if (i + 1 < Layers) Next(n, 3, l.FfnPost, layers[i + 1].AttnNorm, identity);
-            else if (logits > 0) Next(logits, 3, l.FfnPost, outputNorm, select);
-        }
-        for (int first = 0; first < logits; first += LogitRows)
-        {
-            int count = Math.Min(LogitRows, logits - first);
-            if (first > 0) // les noyaux lisent toujours le début des activations
-            {
-                Gpu.Copy(x, x + first * Width, (long)count * Width);
-                Gpu.Copy(xs, xs + first * 4, count * 4);
-                for (int g = 0; g < Width / 256; g++) Gpu.Copy(ratios + g * Layout.RatioBytes, ratios + g * Layout.RatioBytes + first * 4, count * 4);
-                Gpu.Copy(sums, sums + first * 64, (count + 7) / 8 * 512);
-            }
-            Multiply(output, count, headPitch);
-            Gpu.Launch(topKernel, count, y, top + first * StateKernels.CandidateStride);
-        }
+        Run(n, logits);
         Gpu.Download(hostTop, top, (long)logits * StateKernels.CandidateStride);
         Gpu.Wait();
         for (int i = 0; i < n; i++) if (i + 1 == n || steps[i + 1].Sequence != steps[i].Sequence) Trim(steps[i].Sequence);

@@ -31,6 +31,13 @@ internal static unsafe partial class Cuda
     [LibraryImport(Lib)] internal static partial int cuFuncGetAttribute(out int value, int attribute, nint function);
     [LibraryImport(Lib)] internal static partial int cuLaunchKernel(nint kernel, uint gx, uint gy, uint gz, uint bx, uint by, uint bz, uint shared, nint stream, void** args, void** extra);
 
+    [LibraryImport(Lib)] internal static partial int cuStreamBeginCapture_v2(nint stream, int mode);
+    [LibraryImport(Lib)] internal static partial int cuStreamEndCapture(nint stream, out nint graph);
+    [LibraryImport(Lib)] internal static partial int cuGraphInstantiateWithFlags(out nint exec, nint graph, ulong flags);
+    [LibraryImport(Lib)] internal static partial int cuGraphLaunch(nint exec, nint stream);
+    [LibraryImport(Lib)] internal static partial int cuGraphExecDestroy(nint exec);
+    [LibraryImport(Lib)] internal static partial int cuGraphDestroy(nint graph);
+
     internal static void Check(int code, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(code))] string call = "")
     {
         if (code == 0) return;
@@ -107,6 +114,19 @@ public sealed unsafe class Gpu
         Cuda.Check(Cuda.cuFuncGetAttribute(out int registers, 4, f));
         return new(source.Name, f, source.Threads, registers);
     }
+
+    /// <summary>Enregistre une suite de lancements en un graphe, relancé ensuite par un seul appel.</summary>
+    public nint Capture(Action enqueue)
+    {
+        Cuda.Check(Cuda.cuStreamBeginCapture_v2(stream, 1));
+        nint graph;
+        try { enqueue(); } finally { Cuda.Check(Cuda.cuStreamEndCapture(stream, out graph)); }
+        Cuda.Check(Cuda.cuGraphInstantiateWithFlags(out nint exec, graph, 0));
+        Cuda.Check(Cuda.cuGraphDestroy(graph));
+        return exec;
+    }
+    public void LaunchGraph(nint exec) => Cuda.Check(Cuda.cuGraphLaunch(exec, stream));
+    public void FreeGraph(nint exec) => Cuda.Check(Cuda.cuGraphExecDestroy(exec));
 
     /// <summary>Profileur : si présent, encadre chaque lancement d'événements horodatés.</summary>
     public Profiler? Profile { get; set; }

@@ -38,6 +38,35 @@ static class Bench
         }
     }
 
+    /// <summary>Compare les découpages dans le modèle, en alternance, carte chaude : temps par matrice et total.</summary>
+    public static void Tune(Engine e, int[] batches, double seconds)
+    {
+        var options = new[] { (8, 8, 2), (8, 8, 1), (16, 8, 1), (16, 16, 1), (16, 8, 2), (32, 8, 1), (32, 16, 1), (32, 8, 2), (32, 16, 2), (64, 8, 1), (64, 16, 1), (64, 8, 2) };
+        foreach (int n in batches)
+        {
+            var all = Enumerable.Range(0, n > 128 ? 1 : n).Select(i => { var s = e.Create(); Fill(e, s, 64, i); return s; }).ToArray();
+            Step[] Batch() => n > 128 ? Prompt(all[0], n, 7) : all.Select(s => new Step(s, 1000, true)).ToArray();
+            var usable = options.Where(o => o.Item1 <= Math.Max(8, 2 * n) && o.Item1 * 8 >= Math.Min(n, 64)).ToArray();
+            var times = usable.ToDictionary(o => o, _ => new Dictionary<string, List<double>>());
+            for (int round = 0; round < 4; round++)
+                foreach (var o in usable)
+                {
+                    e.Override = o; e.Forward(Batch());
+                    var p = e.Gpu.Profile = new(); var clock = Stopwatch.StartNew(); int passes = 0;
+                    while (clock.Elapsed.TotalSeconds < seconds) { e.Forward(Batch()); passes++; p.Collect(e.Gpu); }
+                    e.Gpu.Profile = null;
+                    if (round == 0) continue; // chauffe
+                    void Add(string key, double ms) { if (!times[o].TryGetValue(key, out var l)) times[o][key] = l = []; l.Add(ms / passes); }
+                    foreach (var g in p.Totals.Where(k => k.Key.StartsWith("gemm")).GroupBy(k => k.Key.Split('_')[1])) Add(g.Key, g.Sum(v => v.Value.Ms));
+                    Add("total", p.Totals.Values.Sum(v => v.Ms));
+                }
+            e.Override = null;
+            foreach (var (o, t) in times.OrderBy(v => v.Value["total"].Average()))
+                Console.WriteLine($"{n,4} jetons, tuile {o.Item1,2}, {o.Item2,2} warps × {o.Item3} : " + string.Join(", ", t.OrderBy(v => v.Key).Select(v => $"{v.Key} {v.Value.Average():F2}")) + " ms");
+            foreach (var s in all) e.Release(s);
+        }
+    }
+
     static void Profile(Engine e, string title, Action run, int times, int tokens)
     {
         var p = e.Gpu.Profile = new();

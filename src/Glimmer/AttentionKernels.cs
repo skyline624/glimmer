@@ -35,7 +35,7 @@ public static class AttentionKernels
         string t = a.Shr(block, 1), head = a.And(block, 1), slot = a.Reg("u32"), pos = a.Reg("u32");
         a.Op($"ld.global.v2.u32 {{{slot}, {pos}}}, [{a.At(rows, t, 8)}]");
         table = a.At(table, a.Mul(slot, tableStride), 4);
-        y = a.At(y, t, Rows * 4);
+        y = a.At(y, t, Rows * 2);
         q = a.At(q, block, QueryBytes);
         string d = a.Mul(lane, 4); // quatre dimensions consécutives par voie
         string[] cos = [], sin = [];
@@ -47,9 +47,7 @@ public static class AttentionKernels
         }
         string[] Vector(string row)
         {
-            var v = a.Regs("f32", 4);
-            a.Op($"ld.global.v4.f32 {Set(v)}, [{a.At(y, a.U("add.u32", row, d), 4)}]");
-            return v;
+            return StateKernels.Halves(a, a.At(y, a.U("add.u32", row, d), 2), 0);
         }
         void Normalize(string[] v, string weights)
         {
@@ -254,13 +252,10 @@ public static class AttentionKernels
         a.Mark(finish);
         a.Barrier();
         string firstColumn = a.Mad(warp, 256, a.Mad(a.And(lane, 7), 32, a.Mul(a.Shr(lane, 3), 4)));
-        string from = a.U("add.u32", buffer, a.Mul(firstColumn, 4)), gate = a.At(a.At(y, t, Rows * 4), a.U("add.u32", a.Mad(head, 2048, RowGate), firstColumn), 4);
-        var z = a.Regs("f32", 8); var g8 = a.Regs("f32", 8);
-        for (int i = 0; i < 2; i++)
-        {
-            a.Op($"ld.shared.v4.f32 {Set(z[(i * 4)..(i * 4 + 4)])}, [{from}+{i * 64}]");
-            a.Op($"ld.global.v4.f32 {Set(g8[(i * 4)..(i * 4 + 4)])}, [{gate}+{i * 64}]");
-        }
+        string from = a.U("add.u32", buffer, a.Mul(firstColumn, 4)), gate = a.At(a.At(y, t, Rows * 2), a.U("add.u32", a.Mad(head, 2048, RowGate), firstColumn), 2);
+        var z = a.Regs("f32", 8);
+        for (int i = 0; i < 2; i++) a.Op($"ld.shared.v4.f32 {Set(z[(i * 4)..(i * 4 + 4)])}, [{from}+{i * 64}]");
+        string[] g8 = [.. StateKernels.Halves(a, gate, 0), .. StateKernels.Halves(a, gate, 32)];
         for (int i = 0; i < 8; i++) a.Op($"mul.f32 {z[i]}, {z[i]}, {StateKernels.Sigmoid(a, g8[i])}");
         string peak = StateKernels.Peak(a);
         StateKernels.Peak(a, peak, z);

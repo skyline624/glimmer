@@ -24,7 +24,7 @@ static class Micro
             int slabs = Layout.Slabs(width), rows = width == 6656 ? 39936 : 6656, per = warp * 16 * stack;
             if (rows % per != 0) continue;
             try { k = gpu.Load(n == 1 ? ProductKernels.Vector(width, warp) : ProductKernels.Matrix(width, tile, warp, stack, twice)); } catch (ArgumentException) { continue; }
-            int blocks = rows / per * slabs, columns = (n + tile - 1) / tile;
+            int blocks = rows / per * (n == 1 ? 1 : slabs), columns = (n + tile - 1) / tile;
             int copies = (int)(area / ((long)rows * width / 2)), launches = 0; double total = 0;
             for (int phase = 0; phase < 2; phase++) // montée en régime puis mesure
             {
@@ -35,7 +35,7 @@ static class Micro
                     for (int i = 0; i < 64; i++, launches++)
                     {
                         nint wi = w + (nint)((long)(launches % copies) * rows * width / 2);
-                        if (n == 1) gpu.Launch(k, blocks, wi, s, z, x, xs, ratios, sums, y, rows); else gpu.Launch(k, blocks * columns, wi, s, z, x, xs, ratios, sums, y, width, columns, rows);
+                        if (n == 1) gpu.Launch(k, blocks, wi, s, z, x, xs, ratios, sums, y); else gpu.Launch(k, blocks * columns, wi, s, z, x, xs, ratios, sums, y, width, columns, rows);
                     }
                     gpu.Record(b); gpu.Wait();
                     total += Gpu.Milliseconds(a, b);
@@ -70,6 +70,40 @@ static class Peak
             double ms = 0; int n = 0;
             for (int i = 0; i < 40; i++) { gpu.Record(a); for (int l = 0; l < 20; l++) gpu.Launch(k, 82 * 8, y, 2000); gpu.Record(b); gpu.Wait(); if (i >= 15) { ms += Gpu.Milliseconds(a, b); n += 20; } }
             Console.WriteLine($"{(fp ? "FP16" : "INT8")} soutenu (+{ops} opérations pour 32 mma) : {82.0 * 8 * 8 * 2000 * 32 * (fp ? 2048 : 4096) * n / ms / 1e9:F1} Tmac/s");
+        }
+    }
+}
+
+/// <summary>Coût d'un lancement : noyau répété (cache d'instructions chaud) ou alterné avec un autre (cache froid).</summary>
+static class Latency
+{
+    public static void Run()
+    {
+        var gpu = new Gpu(0);
+        nint big = gpu.Alloc(1L << 30); gpu.Fill(big, 0, 1L << 28);
+        var norm = gpu.Load(StateKernels.Norm(6656, 3, 1e-5f)); var silu = gpu.Load(StateKernels.Swiglu(19968)); var vector = gpu.Load(ProductKernels.Vector(4096, 8)); var project = gpu.Load(AttentionKernels.Project(true));
+        var matrix = gpu.Load(ProductKernels.Matrix(6656, 32, 16, 1));
+        var attend = gpu.Load(AttentionKernels.Attend());
+        nint p = big, o = big + (256 << 20); nint a = gpu.NewEvent(true), b = gpu.NewEvent(true);
+        void Matrix() => gpu.Launch(matrix, 1, p, p, p, p, p, p, p, p + (512 << 20), 6656, 1, 256);
+        var n0 = gpu.Load(StateKernels.Norm(6656, 0, 1e-5f)); var n1 = gpu.Load(StateKernels.Norm(6656, 1, 1e-5f));
+        var nothing = new Asm("nothing", 256); var empty = gpu.Load(nothing.Build());
+        foreach (var (name, k, launch) in new (string, Kernel, Action)[] { ("vide", empty, () => gpu.Launch(empty, 1)),
+            ("norme", norm, () => gpu.Launch(norm, 1, o, p, p, p, o, o, o, o, p, 0)), ("norme 0", n0, () => gpu.Launch(n0, 1, o, p, p, p, o, o, o, o, p, 0)), ("norme 1", n1, () => gpu.Launch(n1, 1, o, p, p, p, o, o, o, o, p, 0)), ("swiglu", silu, () => gpu.Launch(silu, 3, p, o, o, o, o)),
+            ("attention", attend, () => gpu.Launch(attend, 2, p, p, p, 1, p, p, o, o, o, o, 2048)),
+            ("projection", project, () => gpu.Launch(project, 2, p, p, p, o, o, p, 1, p, p)), ("gemv 4096, 128 lignes", vector, () => gpu.Launch(vector, 1, p, p, p, p, p, p, p, p + (512 << 20))) })
+        {
+            double Time(int n, Action before)
+            {
+                double ms = 0;
+                for (int i = 0; i < n; i++) { before(); gpu.Record(a); launch(); gpu.Record(b); gpu.Wait(); ms += Gpu.Milliseconds(a, b); }
+                return ms / n * 1000;
+            }
+            double chain = 0;
+            for (int i = 0; i < 4; i++) { launch(); gpu.Record(a); for (int j = 0; j < 500; j++) launch(); gpu.Record(b); gpu.Wait(); chain = Gpu.Milliseconds(a, b) / 500 * 1000; }
+            nint graph = gpu.Capture(() => { for (int j = 0; j < 500; j++) launch(); }); double recorded = 0;
+            for (int i = 0; i < 4; i++) { gpu.Record(a); gpu.LaunchGraph(graph); gpu.Record(b); gpu.Wait(); recorded = Gpu.Milliseconds(a, b) / 500 * 1000; }
+            Console.WriteLine($"{name,-22} : en graphe {recorded:F1} µs, en chaîne {chain:F1} µs, chaud {Time(200, launch):F1} µs, froid {Time(200, Matrix):F1} µs, {k.Registers} registres");
         }
     }
 }
