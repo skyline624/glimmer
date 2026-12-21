@@ -14,9 +14,10 @@ switch (args.FirstOrDefault())
         using (var engine = Load())
             Bench.Run(engine, Option("--requests", "1,2,4,8,16,32,64,128").Split(',').Select(int.Parse).ToArray(), int.Parse(Option("--context", "512")), int.Parse(Option("--steps", "48")), args.Contains("--profile"));
         return 0;
+    case "peak": Peak.Run(); return 0;
     case "micro":
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();
-        Micro.Run(List("--tokens", "1,8,16,32,64,512"), List("--widths", "6656,19968,4096"), List("--warps", "4,8,16"), List("--parts", "1,2,3,4,6"));
+        Micro.Run(List("--tokens", "1,8,32,128,512"), List("--widths", "6656,19968,4096"), List("--warps", "4,8,16"), List("--tiles", "8,16,32,64"), List("--stacks", "1,2"), double.Parse(Option("--seconds", "2")));
         return 0;
     default: Console.Error.WriteLine("Usage : glimmer check|bench|reference [--model F] [--reference F]"); return 2;
 }

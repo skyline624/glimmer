@@ -117,11 +117,11 @@ public static class AttentionKernels
 
     /// <summary>Produit scalaire, softmax en ligne, combinaison des V, porte sigmoïde et quantification pour la projection O.
     /// Les huit warps se partagent les positions par tranches de 16 puis fusionnent leurs résultats partiels.
-    /// Paramètres : q, pages de la couche, table, pas de table, lignes, y (porte), x, xs, fenêtre (positions visibles).</summary>
+    /// Paramètres : q, pages de la couche, table, pas de table, lignes, y (porte), x, échelles, ratios, sommes, fenêtre (positions visibles).</summary>
     public static KernelSource Attend()
     {
         var a = new Asm("attend", 256);
-        string q = a.Ptr(), pages = a.Ptr(), table = a.Ptr(), tableStride = a.Int(), rows = a.Ptr(), y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), window = a.Int();
+        string q = a.Ptr(), pages = a.Ptr(), table = a.Ptr(), tableStride = a.Int(), rows = a.Ptr(), y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), window = a.Int();
         a.Shared("merge", 4 * 8192);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
         string t = a.Shr(block, 1), head = a.And(block, 1), slot = a.Reg("u32"), pos = a.Reg("u32");
@@ -262,8 +262,12 @@ public static class AttentionKernels
             a.Op($"ld.global.v4.f32 {Set(g8[(i * 4)..(i * 4 + 4)])}, [{gate}+{i * 64}]");
         }
         for (int i = 0; i < 8; i++) a.Op($"mul.f32 {z[i]}, {z[i]}, {StateKernels.Sigmoid(a, g8[i])}");
+        string peak = StateKernels.Peak(a);
+        StateKernels.Peak(a, peak, z);
+        StateKernels.BlockReduce(a, "max.f32", lane, warp, peak, "merge"); // une tranche de la projection O par tête KV
         string group = a.Mad(head, 8, warp);
-        StateKernels.Quantize(a, lane, z, a.At(a.At(x, t, 4096), group, 256), a.At(a.At(xs, t, 8), group, Layout.MaxBatch * 8));
+        StateKernels.Scale(a, tid, peak, null, a.At(xs, head, Layout.ScaleBytes), t);
+        StateKernels.Quantize(a, lane, z, peak, a.At(a.At(x, t, 4096), group, 256), a.At(ratios, group, Layout.RatioBytes), a.At(sums, head, Layout.SumBytes), t, warp);
         return a.Build();
     }
 }

@@ -8,14 +8,15 @@ public static class StateKernels
     /// <summary>Colonnes traitées par une voie : deux mots de quatre colonnes, à e et e+16.</summary>
     static string FirstColumn(Asm a, string lane) => a.Mad(a.And(lane, 7), 32, a.Mul(a.Shr(lane, 3), 4));
 
-    /// <summary>Quantifie un groupe de 256 valeurs (8 par voie) en INT8 symétrique et range (échelle, somme).
-    /// x : adresse du groupe ; xs : adresse de la paire d'échelles.</summary>
-    internal static void Quantize(Asm a, string lane, string[] v, string x, string xs)
+    /// <summary>Quantifie un groupe de 256 valeurs (8 par voie) en INT8 symétrique selon son propre maximum, puis range son
+    /// ratio et sa somme. peak : maximum de la tranche ; x, ratios : adresses du groupe ; sums : sommes de la tranche.</summary>
+    internal static void Quantize(Asm a, string lane, string[] v, string peak, string x, string ratios, string sums, string token, string group)
     {
-        string max = a.F("mov.f32", Hex(1e-20));
-        foreach (var f in v) a.Op($"max.f32 {max}, {max}, {a.F("abs.f32", f)}");
+        string max = Peak(a);
+        Peak(a, max, v);
         a.Reduce("max.f32", max);
-        string inverse = a.F("div.full.f32", Hex(127), max), sum = a.Reg("s32");
+        string inverse = a.F("div.full.f32", Hex(127), max), ratio = a.F("div.full.f32", max, peak);
+        string sum = a.Reg("s32");
         a.Op($"mov.b32 {sum}, 0");
         var words = new string[2];
         for (int h = 0; h < 2; h++)
@@ -32,8 +33,25 @@ public static class StateKernels
         }
         a.Op($"st.global.v2.b32 [{a.At(x, lane, 8)}], {Set(words)}");
         a.Reduce("add.s32", sum);
-        string scale = a.F("mul.f32", max, Hex(1.0 / 127)), total = a.F("mul.f32", a.F("cvt.rn.f32.s32", sum), scale);
-        a.If(a.P("setp.eq.u32", lane, 0), () => a.Op($"st.global.v2.f32 [{xs}], {{{scale}, {total}}}"));
+        // Layout.Sum(jeton, groupe)
+        string voice = a.Mad(a.And(token, 7), 4, a.And(a.Shr(group, 1), 3));
+        string half = a.Mad(voice, 8, a.Mad(a.Shr(group, 4), 4, a.Mad(a.And(a.Shr(group, 3), 1), 2, a.And(group, 1))));
+        string dst = a.At(a.At(sums, a.Shr(token, 3), 512), half, 2), value = a.H("cvt.rn.f16.f32", a.F("mul.f32", a.F("cvt.rn.f32.s32", sum), ratio)), where = a.At(ratios, token, 4);
+        a.If(a.P("setp.eq.u32", lane, 0), () => { a.Op($"st.global.b16 [{dst}], {value}"); a.Op($"st.global.f32 [{where}], {ratio}"); });
+    }
+
+    /// <summary>Maximum absolu courant ; plancher pour éviter la division par zéro.</summary>
+    internal static string Peak(Asm a) => a.F("mov.f32", Hex(1e-20));
+    internal static void Peak(Asm a, string max, IEnumerable<string> v) { foreach (var f in v) a.Op($"max.f32 {max}, {max}, {a.F("abs.f32", f)}"); }
+
+    /// <summary>Range l'échelle de la tranche (divisée par 16, voir Layout).
+    /// gain : facteur appliqué aux valeurs réelles par rapport à celles qui seront quantifiées.</summary>
+    internal static void Scale(Asm a, string tid, string max, string? gain, string xs, string token)
+    {
+        string scale = a.F("mul.f32", max, Hex(1.0 / 127 / 16));
+        if (gain != null) a.Op($"mul.f32 {scale}, {scale}, {gain}");
+        string dst = a.At(xs, token, 4);
+        a.If(a.P("setp.eq.u32", tid, 0), () => a.Op($"st.global.f32 [{dst}], {scale}"));
     }
 
     static string[] Load8(Asm a, string ptr, string column, int stride = 4)
@@ -45,28 +63,32 @@ public static class StateKernels
         return v;
     }
 
-    /// <summary>Somme de `r` sur les 256 fils du bloc.</summary>
-    internal static void BlockSum(Asm a, string lane, string warp, string r, string symbol)
+    /// <summary>Réduction de `r` sur les 256 fils du bloc ; op = add.f32 ou max.f32.</summary>
+    internal static void BlockReduce(Asm a, string op, string lane, string warp, string r, string symbol)
     {
-        a.Reduce("add.f32", r);
+        a.Reduce(op, r);
         string buffer = a.U("mov.u32", symbol), slot = a.U("add.u32", buffer, a.Mul(warp, 4));
         a.If(a.P("setp.eq.u32", lane, 0), () => a.Op($"st.shared.f32 [{slot}], {r}"));
         a.Barrier();
-        a.Op($"mov.f32 {r}, {Hex(0)}");
-        for (int i = 0; i < 8; i++) { string t = a.Reg("f32"); a.Op($"ld.shared.f32 {t}, [{buffer}+{i * 4}]"); a.Op($"add.f32 {r}, {r}, {t}"); }
+        for (int i = 0; i < 8; i++)
+        {
+            string t = a.Reg("f32");
+            a.Op($"ld.shared.f32 {t}, [{buffer}+{i * 4}]");
+            a.Op(i == 0 ? $"mov.f32 {r}, {t}" : $"{op} {r}, {r}, {t}");
+        }
         a.Barrier();
     }
 
     /// <summary>Fin d'un sous-bloc et début du suivant, un bloc par jeton :
     /// h += y/rms(y, 1e-8)·post, puis z = h/rms(h, eps)·pre, quantifié.
-    /// Paramètres : h, y, post, pre, x, xs, sélection (u32 : jeton source de chaque sortie), pas de y (flottants).
+    /// Paramètres : h, y, post, pre, x, échelles, ratios, sommes, sélection (u32 : jeton source de chaque sortie), pas de y (flottants).
     /// y est la somme de `parts` tranches consécutives (voir ProductKernels) ; 0 : début du modèle, sans résidu.</summary>
     public static KernelSource Norm(int width, int parts, float eps)
     {
         int groups = width / 256;
         bool residual = parts > 0;
         var a = new Asm($"norm_{width}_{parts}", 256);
-        string h = a.Ptr(), y = a.Ptr(), post = a.Ptr(), pre = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), select = a.Ptr(), stride = a.Int();
+        string h = a.Ptr(), y = a.Ptr(), post = a.Ptr(), pre = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr(), select = a.Ptr(), stride = a.Int();
         a.Shared("partial", 32);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), index = a.Block(), t = a.Reg("u32");
         a.Op($"ld.global.u32 {t}, [{a.At(select, index, 4)}]");
@@ -100,10 +122,11 @@ public static class StateKernels
         {
             y = a.L("add.u64", y, a.L("shl.b64", a.L("mul.wide.u32", t, stride), 2));
             Each((_, o) => { foreach (var v in Y4(o)) a.Op($"fma.rn.f32 {sum}, {v}, {v}, {sum}"); });
-            BlockSum(a, lane, warp, sum, "partial");
+            BlockReduce(a, "add.f32", lane, warp, sum, "partial");
             factor = a.F("rsqrt.approx.f32", a.F("fma.rn.f32", sum, Hex(1.0 / width), Hex(1e-8)));
             a.Op($"mov.f32 {sum}, {Hex(0)}");
         }
+        string max = Peak(a);
         Each((_, o) =>
         {
             var v = V4(h, o);
@@ -114,44 +137,60 @@ public static class StateKernels
                 a.Op($"st.global.v4.f32 [{a.L("add.u64", h, o)}], {Set(v)}");
             }
             foreach (var f in v) a.Op($"fma.rn.f32 {sum}, {f}, {f}, {sum}");
+            Peak(a, max, V4(pre, o).Select((p, i) => a.F("mul.f32", v[i], p)).ToArray());
         });
-        BlockSum(a, lane, warp, sum, "partial");
+        BlockReduce(a, "add.f32", lane, warp, sum, "partial");
         string inverse = a.F("rsqrt.approx.f32", a.F("fma.rn.f32", sum, Hex(1.0 / width), Hex(eps)));
+        BlockReduce(a, "max.f32", lane, warp, max, "partial");
+        Scale(a, tid, max, inverse, xs, index);
         string first = FirstColumn(a, lane);
         x = a.At(x, index, width);
-        xs = a.At(xs, index, 8);
         a.Loop(warp, groups, 8, g =>
         {
             string column = a.Mad(g, 256, first);
             var v = Load8(a, h, column); var p = Load8(a, pre, column);
-            for (int i = 0; i < 8; i++) { a.Op($"mul.f32 {v[i]}, {v[i]}, {inverse}"); a.Op($"mul.f32 {v[i]}, {v[i]}, {p[i]}"); }
-            Quantize(a, lane, v, a.At(x, g, 256), a.At(xs, g, Layout.MaxBatch * 8));
+            for (int i = 0; i < 8; i++) a.Op($"mul.f32 {v[i]}, {v[i]}, {p[i]}");
+            Quantize(a, lane, v, max, a.At(x, g, 256), a.At(ratios, g, Layout.RatioBytes), sums, index, g);
         });
         return a.Build();
     }
 
-    /// <summary>silu(gate)·up quantifié ; y = [gate, up] par jeton. Trois blocs par jeton.
-    /// Paramètres : y, x, xs.</summary>
-    public static KernelSource Swiglu(int width, int parts)
+    /// <summary>silu(gate)·up quantifié ; y = [gate, up] par jeton. Un bloc par jeton et par tranche.
+    /// Paramètres : y, x, échelles, ratios, sommes.</summary>
+    public static KernelSource Swiglu(int width)
     {
-        int groups = width / 256, each = groups / parts;
+        int slabs = Layout.Slabs(width), each = width / 256 / slabs;
         var a = new Asm("swiglu", 256);
-        string y = a.Ptr(), x = a.Ptr(), xs = a.Ptr();
+        string y = a.Ptr(), x = a.Ptr(), xs = a.Ptr(), ratios = a.Ptr(), sums = a.Ptr();
+        a.Shared("partial", 32);
         string tid = a.Tid(), lane = a.And(tid, 31), warp = a.Shr(tid, 5), block = a.Block();
-        string t = a.U("div.u32", block, parts), part = a.U("rem.u32", block, parts), first = FirstColumn(a, lane);
-        y = a.At(y, t, width * 8); x = a.At(x, t, width); xs = a.At(xs, t, 8);
-        string up = a.L("add.u64", y, width * 4);
-        a.Loop(warp, each, 8, i =>
+        string t = a.U("div.u32", block, slabs), slab = a.U("rem.u32", block, slabs), first = FirstColumn(a, lane);
+        y = a.At(a.At(y, t, width * 8), slab, each * 1024); x = a.At(a.At(x, t, width), slab, each * 256);
+        xs = a.At(xs, slab, Layout.ScaleBytes); sums = a.At(sums, slab, Layout.SumBytes);
+        string up = a.L("add.u64", y, width * 4), max = Peak(a);
+        int turns = (each + 7) / 8;
+        var values = new string[turns][];
+        void Turn(int i, Action<string> content)
         {
-            string g = a.Mad(part, each, i), column = a.Mad(g, 256, first);
-            var v = Load8(a, y, column); var u = Load8(a, up, column);
-            for (int k = 0; k < 8; k++)
+            string g = a.Mad(i, 8, warp), skip = a.Label();
+            a.Branch(skip, a.P("setp.ge.u32", g, each)); content(g); a.Mark(skip);
+        }
+        for (int i = 0; i < turns; i++)
+        {
+            values[i] = a.Regs("f32", 8);
+            foreach (var f in values[i]) a.Op($"mov.f32 {f}, {Hex(0)}");
+            Turn(i, g =>
             {
-                a.Op($"mul.f32 {u[k]}, {u[k]}, {v[k]}");
-                a.Op($"mul.f32 {v[k]}, {u[k]}, {Sigmoid(a, v[k])}");
-            }
-            Quantize(a, lane, v, a.At(x, g, 256), a.At(xs, g, Layout.MaxBatch * 8));
-        });
+                string column = a.Mad(g, 256, first);
+                var v = Load8(a, y, column); var u = Load8(a, up, column);
+                for (int k = 0; k < 8; k++) a.Op($"mul.f32 {values[i][k]}, {a.F("mul.f32", u[k], v[k])}, {Sigmoid(a, v[k])}");
+            });
+            Peak(a, max, values[i]);
+        }
+        BlockReduce(a, "max.f32", lane, warp, max, "partial");
+        Scale(a, tid, max, null, xs, t);
+        ratios = a.At(ratios, slab, each * Layout.RatioBytes);
+        for (int i = 0; i < turns; i++) Turn(i, g => Quantize(a, lane, values[i], max, a.At(x, g, 256), a.At(ratios, g, Layout.RatioBytes), sums, t, g));
         return a.Build();
     }
 
@@ -203,7 +242,7 @@ public static class StateKernels
             a.Op($"add.f32 {sum}, {sum}, {a.F("ex2.approx.f32", a.F("mul.f32", a.F("sub.f32", v, max), Hex(1.4426950408889634)))}");
             a.Op($"atom.shared.add.u32 {a.Reg("u32")}, [{a.U("add.u32", histogram, a.Mul(Bin(v), 4))}], 1");
         });
-        BlockSum(a, lane, warp, sum, "partial");
+        BlockReduce(a, "add.f32", lane, warp, sum, "partial");
         // Premier intervalle dont le cumul atteint `keep` (calcul identique sur tous les fils).
         string cut = a.U("mov.u32", 0), total = a.U("mov.u32", 0), top = a.Label(), done = a.Label();
         a.Mark(top);
