@@ -79,6 +79,24 @@ de 34 à 150 ms (95 %). 12 clients coupés pendant l'encodage : serveur revenu �
 Réglages : demander à la mémoire la tranche suivante avant de calculer la courante (−10 %), limiter à 128 registres pour loger deux blocs par
 processeur (−10 %) ; à 96, les débordements multiplient le temps par 2,7. La carte est alors à sa limite de 250 W, puis de température.
 
+## Équipe d'agents et contexte 256k (2026-12-22)
+
+**Contexte 262 144** (`glimmer depth`, GPU0) : à 261 120 jetons, préremplissage 596 jetons/s, décodage 45,0 jetons/s (48,6 à 8 192), 1 088 Mio. Dix codes
+répartis dans deux textes de 257 000 jetons : 10/10 deux fois, 307 s de bout en bout.
+
+**Équipe** (`glimmer team`), problèmes 18 à 25 de apex-shortlist, un tirage par méthode :
+
+| Méthode | Justes | Jetons par problème | Durée |
+|---|---|---|---|
+| Agent seul, 131 072 jetons au plus (`--solo`) | 6/8 | 22 000 | 266 s, 8 problèmes à la fois |
+| Première équipe : 16 agents × 8 192, vérificateurs neufs | 6/8 | 150 000 | 298 s |
+| Équipe actuelle : 3 éclaireurs, puis 8 × 32 768 et discussion | 8/8 | 99 000 | 346 s |
+
+- Un agent coupé à 8 192 jetons ne réussit que 31 à 35 % du temps : cette coupure faisait paraître la première équipe bien meilleure qu'un agent seul.
+- Équipe actuelle : 2 erreurs du vote corrigées, aucune bonne réponse abîmée, un problème résolu sans qu'aucun agent l'ait trouvé seul.
+- **Non démontré** : 8 problèmes de maths, protocole revu après les échecs sur ces mêmes problèmes. Reste à comparer, sur les problèmes 26 à 31,
+  avec 4 agents seuls suivis d'un vote (coût voisin).
+
 ## Ce que les mesures ont appris
 
 - **La carte est limitée en puissance puis en température.** 1 000 MHz environ à 32 requêtes, 890 MHz à 128. Le même noyau passe de 1 900 à
@@ -96,4 +114,4 @@ processeur (−10 %) ; à 96, les débordements multiplient le temps par 2,7. La
 2. Grammaire JSON pour `response_format` et les outils.
 3. Passe du brouillon (4 ms, dont environ 1,5 de lecture de poids) : fusionner ses petits noyaux.
 4. Préremplissage au-delà de 60 000 jetons (1 500 puis 980 jetons/s) : partager les lectures du cache entre jetons voisins.
-5. Branchement dans serveur-ia par le relais OpenAI.
+5. Équipe : problèmes 26 à 31, puis exécution de code isolée pour les vérifications.

@@ -81,7 +81,7 @@ static class Bench
     public static void Depth(Engine e, int most)
     {
         var s = e.Create(); var p = Prompt(s, most, 3); int done = 0;
-        foreach (int depth in new[] { 2048, 8192, 16384, 32768, 65536, 98304, 130048 }.Where(d => d <= most))
+        foreach (int depth in new[] { 2048, 8192, 16384, 32768, 65536, 98304, 130048, 196608, 261120 }.Where(d => d <= most))
         {
             var clock = Stopwatch.StartNew(); int from = done;
             for (; done < depth; done += Math.Min(Engine.MaxBatch, depth - done)) e.Forward(p.AsSpan(done, Math.Min(Engine.MaxBatch, depth - done)));

@@ -22,7 +22,7 @@ switch (args.FirstOrDefault())
             await global::Load.Run(Option("--url", "http://127.0.0.1:8130"), agents, int.Parse(Option("--turns", "3")), int.Parse(Option("--shared", "3000")), int.Parse(Option("--history", "5000")), int.Parse(Option("--added", "500")), int.Parse(Option("--output", "300")));
         return 0;
     case "team": // seul, vote et équipe sur des problèmes à réponse vérifiable
-        await Exam.Run(Option("--url", "http://127.0.0.1:8130"), Option("--tasks", ".cache/tasks/aime2026.json"), int.Parse(Option("--agents", "16")), int.Parse(Option("--rounds", "2")), int.Parse(Option("--budget", "8192")), int.Parse(Option("--skip", "0")), int.Parse(Option("--count", "1000")), args.Contains("--solo"));
+        await Exam.Run(Option("--url", "http://127.0.0.1:8130"), Option("--tasks", ".cache/tasks/aime2026.json"), int.Parse(Option("--agents", "8")), int.Parse(Option("--rounds", "3")), int.Parse(Option("--budget", "32768")), int.Parse(Option("--skip", "0")), int.Parse(Option("--count", "1000")), args.Contains("--solo"), int.Parse(Option("--parallel", "8")));
         return 0;
     case "tokens": // compare le découpage de texte à celui de llama-server
         return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "/mnt/donnees/llama.cpp"));
@@ -34,7 +34,7 @@ switch (args.FirstOrDefault())
         using (var engine = Load()) Bench.Speculate(engine, Option("--requests", "1,2,4,8,16").Split(',').Select(int.Parse).ToArray(), reference);
         return 0;
     case "depth":
-        using (var engine = Load()) Bench.Depth(engine, int.Parse(Option("--context", "130048")));
+        using (var engine = Load()) Bench.Depth(engine, int.Parse(Option("--context", "261120")));
         return 0;
     case "vision": return Images.Check(Encoder(), Option("--images", ".cache/images"), args.Contains("--thorough"));
     case "peak": Peak.Run(); return 0;
@@ -50,7 +50,7 @@ string Encoder() => Option("--vision", Path.Combine(Path.GetDirectoryName(model)
 Engine Load()
 {
     var clock = Stopwatch.StartNew();
-    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")), CacheMb = int.Parse(Option("--cache-mb", "0")), DraftPath = args.Contains("--no-draft") ? null : Option("--draft", Path.Combine(Path.GetDirectoryName(model)!, "dflash-" + Path.GetFileName(model))), DraftSlots = int.Parse(Option("--draft-slots", "16")),
+    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "262144")), MarginMb = int.Parse(Option("--margin", "400")), CacheMb = int.Parse(Option("--cache-mb", "0")), DraftPath = args.Contains("--no-draft") ? null : Option("--draft", Path.Combine(Path.GetDirectoryName(model)!, "dflash-" + Path.GetFileName(model))), DraftSlots = int.Parse(Option("--draft-slots", "16")),
         VisionPath = args[0] != "serve" || args.Contains("--no-vision") ? null : Encoder(), ImageTokens = int.Parse(Option("--image-tokens", "4096")) });
     Console.WriteLine($"chargement {clock.Elapsed.TotalSeconds:F1} s, cache {engine.TotalUnits} unités ({(long)engine.TotalUnits * Layout.UnitBytes >> 20} Mio)");
     return engine;

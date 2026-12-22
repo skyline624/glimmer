@@ -33,13 +33,20 @@ public sealed class TeamTests
     [InlineData("rien", "")]
     public void ReadsLastResult(string text, string wanted) => Assert.Equal(wanted, Team.Last(text, "RESULT"));
 
+    [Theory]
+    [InlineData("ERROR: step 3 drops a sign\nRESULT: 4", true)]
+    [InlineData("ERROR: None.\nRESULT: 4", false)]
+    [InlineData("**ERROR:** no error found\nRESULT: 4", false)]
+    [InlineData("RESULT: 4", false)]
+    public void ChangingResultNeedsNamedError(string text, bool wanted) => Assert.Equal(wanted, Team.Named(text, "ERROR"));
+
     [Fact]
     public void ParsesOptions()
     {
         Assert.Null(TeamOptions.Parse(null, false)); Assert.Null(TeamOptions.Parse(JsonNode.Parse("false"), true));
-        Assert.Equal(16, TeamOptions.Parse(null, true)!.Agents); Assert.Equal(32, TeamOptions.Parse(JsonNode.Parse("32"), false)!.Agents);
+        Assert.Equal(8, TeamOptions.Parse(null, true)!.Agents); Assert.Equal(32, TeamOptions.Parse(JsonNode.Parse("32"), false)!.Agents);
         Assert.Equal(1, TeamOptions.Parse(JsonNode.Parse("""{"agents":8,"rounds":1}"""), false)!.Rounds);
-        Assert.Throws<BadRequest>(() => TeamOptions.Parse(JsonNode.Parse("500"), false));
+        Assert.Throws<BadRequest>(() => TeamOptions.Parse(JsonNode.Parse("4"), false));
         Assert.Throws<BadRequest>(() => TeamOptions.Parse(JsonNode.Parse("\"oui\""), false));
     }
 }

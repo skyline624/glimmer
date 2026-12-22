@@ -4,11 +4,11 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Glimmer;
 
-/// <param name="Agents">Agents de la première phase.</param>
-/// <param name="Rounds">Tours de vérification au plus.</param>
-/// <param name="Budget">Jetons au plus par agent et par tour, avant la conclusion demandée.</param>
-/// <param name="Quorum">Part des agents d'un tour dont l'accord suffit pour arrêter les retardataires ; 1 : les attendre tous.</param>
-sealed record TeamOptions(int Agents = 16, int Rounds = 2, int Budget = 8192, double Quorum = 0.75)
+/// <param name="Agents">Agents de l'équipe complète ; elle n'est déployée qu'en cas de doute des éclaireurs.</param>
+/// <param name="Rounds">Interventions au plus par agent dans la discussion.</param>
+/// <param name="Budget">Jetons au plus par agent pour trouver son résultat ; un quart de plus par intervention.</param>
+/// <param name="Quorum">Part des agents dont l'accord suffit pour arrêter les autres.</param>
+sealed record TeamOptions(int Agents = 8, int Rounds = 3, int Budget = 32768, double Quorum = 0.75)
 {
     /// <summary>Lit le champ « swarm » : true, un nombre d'agents, ou {agents, rounds, max_tokens}. Null : pas d'équipe.</summary>
     public static TeamOptions? Parse(JsonNode? node, bool named)
@@ -22,21 +22,19 @@ sealed record TeamOptions(int Agents = 16, int Rounds = 2, int Budget = 8192, do
             JsonValue v when v.TryGetValue(out int n) => d with { Agents = n },
             _ => throw new BadRequest("swarm : true, un nombre d'agents ou un objet {agents, rounds, max_tokens, quorum} attendu."),
         };
-        if (o != null && (o.Agents is < 2 or > 64 || o.Rounds is < 0 or > 4 || o.Budget is < 256 or > 65536 || o.Quorum is not (> 0.5 and <= 1))) throw new BadRequest("swarm : agents de 2 à 64, rounds de 0 à 4, max_tokens de 256 à 65536, quorum de 0,5 (exclu) à 1.");
+        if (o != null && (o.Agents is < 8 or > 64 || o.Rounds is < 0 or > 4 || o.Budget is < 256 or > 65536 || o.Quorum is not (> 0.5 and <= 1))) throw new BadRequest("swarm : agents de 8 à 64, rounds de 0 à 4, max_tokens de 256 à 65536, quorum de 0,5 (exclu) à 1.");
         return o;
     }
 }
 
-/// <summary>Équipe d'agents derrière une seule demande. Toutes les conversations partent du même état du cache, et le
-/// tableau commun ne fait que s'allonger : chaque message n'est lu qu'une fois par la carte, quel que soit le nombre
-/// d'agents. Règles imposées, et non demandées au modèle :
-/// – premier tour à l'aveugle : aucun agent ne voit les autres avant d'avoir répondu ;
-/// – une approche différente par agent ;
-/// – les résultats sont ensuite examinés par des agents neufs, qui voient les arguments mais pas le nombre de partisans ;
-/// – un résultat apporté par un contradicteur doit à son tour être vérifié par d'autres avant de pouvoir être retenu.</summary>
+/// <summary>Équipe d'agents derrière une seule demande. Règles imposées par le moteur, et non demandées au modèle :
+/// – trois éclaireurs répondent d'abord, sans se voir ; le reste de l'équipe n'est déployé que s'ils divergent ou peinent ;
+/// – chaque agent cherche à l'aveugle jusqu'à son premier résultat, ou jusqu'à la moitié de son budget s'il est bloqué ;
+/// – les messages arrivent ensuite d'eux-mêmes dans son contexte, et seul un désaccord le fait intervenir ;
+/// – un agent ne change de résultat qu'en nommant l'étape fausse ; aucun décompte des partisans n'est montré.</summary>
 sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options, JsonArray? tools, Action<string> report, CancellationToken cancel)
 {
-    const int PostLength = 1600, Reserve = 24576;
+    const int PostLength = 1600, Reserve = 24576, Scouts = 3, Shown = 10;
     static readonly string[] Angles =
     [
         "Work forward from the given facts, step by step.", "Work backward from what is asked.", "Reformulate the request in a different framework before solving it.",
@@ -47,18 +45,24 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
 
     public sealed class Candidate
     {
-        public required int Number { get; init; }
         public required string Result { get; init; }
-        /// <summary>Argument le plus complet parmi ceux qui mènent à ce résultat.</summary>
-        public required string Evidence { get; set; }
-        public bool Shown { get; set; }
+        /// <summary>Agents arrivés seuls à ce résultat.</summary>
         public int Support { get; set; }
-        public int Confirmed { get; set; }
-        public int Refuted { get; set; }
+        /// <summary>Agents qui le défendent à la fin.</summary>
+        public int Final { get; set; }
         public double Score { get; set; }
     }
-    sealed record Check(Candidate Target, Reply Reply);
-    sealed record Reply(string Text, string Result, string Verdict, bool Complete);
+    /// <param name="Context">Conversation complète de l'agent, dont l'état reste en cache : il peut reprendre sans rien relire.</param>
+    sealed record Reply(string Text, string Result, bool Complete, int[] Context);
+    sealed record Post(int Author, string Text, string Result);
+    sealed class Member(int number)
+    {
+        public int Number => number;
+        public int[] Context = [];
+        public string Position = "";
+        public int Read, Turns;
+        public bool Blind = true, Searching = true;
+    }
 
     public List<string> Blind { get; } = [];
     public List<Candidate> Candidates { get; } = [];
@@ -72,12 +76,12 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
     int[] Note(string text) => [tokenizer.Start, .. tokenizer.Encode("system"), tokenizer.Message, .. tokenizer.Encode(text), tokenizer.EndTurn];
     int[] Begin(string header) => [tokenizer.Start, .. tokenizer.Encode("assistant" + header), .. header.Length > 0 ? new[] { tokenizer.Message } : []];
 
-    async Task<(List<int> Tokens, Finish Finish)> Generate(int[] prompt, int[] checkpoints, int limit, int seed, CancellationToken stop)
+    async Task<(List<int> Tokens, Finish Finish)> Generate(int[] prompt, int[] checkpoints, int limit, int seed, CancellationToken stop, bool keep = false)
     {
         var produced = new List<int>(); var done = new TaskCompletionSource<(Finish, string?)>(TaskCreationOptions.RunContinuationsAsynchronously);
         scheduler.Submit(new()
         {
-            Prompt = prompt, Images = images, Checkpoints = checkpoints, Transient = true, MaxTokens = limit, Cancel = stop,
+            Prompt = prompt, Images = images, Checkpoints = checkpoints, Transient = !keep, MaxTokens = limit, Cancel = stop,
             Sampling = sampling with { Temperature = Math.Max(sampling.Temperature, 0.7f), Seed = sampling.Seed is int s ? s + seed : null },
             StopTokens = [tokenizer.EndTurn, tokenizer.End], OnToken = p => { produced.Add(p.Token); return true; }, OnEnd = (f, e) => done.SetResult((f, e)),
         });
@@ -90,18 +94,36 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
 
     const string Conclude = "Your time is up. Conclude now from the work above, in at most 150 words: state the decisive argument, what is unproven, then the required last lines.";
 
+    const string Ending = "In your final message give the decisive argument in at most 200 words, flag anything you did not check, and end with a line \"RESULT: \" followed by the bare result only, on that same line. Write \"RESULT: UNDETERMINED\" if you did not reach one.";
+    const string Partial = "Pause here and report to your teammates in at most 150 words: what you established, what you ruled out, and where you are stuck. End with \"RESULT: UNDETERMINED\", or with \"RESULT: \" and the bare result only if you have actually established it. You will be able to continue afterwards.";
+    const string Debate = """
+At least one teammate reached a different result. Find where the reasoning splits: test both results on a case where they differ, or name the exact step that is wrong, in theirs or in yours. Repeating steps already done does not count as a check, and neither do a confident tone or agreement between teammates. Keep your result unless you can name the specific error in it. Do not call tools.
+In at most 200 words, give only new information. End with three lines:
+"CHECKED: " followed by what you verified by a different method, or NONE
+"ERROR: " followed by the specific wrong step in your own earlier result, or NONE
+"RESULT: " followed by the bare result you now hold, on that same line
+""";
+
+    /// <summary>L'agent a-t-il rempli cette ligne autrement que par « rien » ?</summary>
+    internal static bool Named(string text, string line) => Last(text, line) is { Length: > 0 } v && !Regex.IsMatch(v, @"^\W*(none|nothing|no|n/a|not checked|no error)\b.{0,20}$", RegexOptions.IgnoreCase);
+
+    /// <summary>Messages à lire : les deux derniers par résultat, ceux qui contredisent l'agent d'abord.</summary>
+    static string Board(Post[] unread, string position) => "Messages from teammates working on the same request. Any of them may be wrong.\n\n" + string.Join("\n\n",
+        unread.GroupBy(p => Normal(p.Result)).SelectMany(g => g.TakeLast(2)).OrderBy(p => p.Result.Length == 0 || Normal(p.Result) == Normal(position)).Take(Shown).Select(p => $"[Agent {p.Author}]\n{Cut(p.Text, PostLength)}"));
+
     /// <summary>Fait travailler un agent depuis le tableau `shared`. S'il épuise son budget, il est arrêté et conclut avec
     /// ce qu'il a, à partir de son propre état.</summary>
     /// <returns>Null si le tour a été arrêté avant sa conclusion.</returns>
-    async Task<Reply?> Work(int[] shared, string assignment, int budget, int seed, CancellationToken stop, string conclude = Conclude, int more = 700)
+    async Task<Reply?> Work(int[] shared, string assignment, int budget, int seed, CancellationToken stop, string conclude = Conclude, int more = 700, bool keep = false)
     {
         int[] prompt = [.. shared, .. Note(assignment), .. Begin("")];
-        var (produced, finish) = await Generate(prompt, [shared.Length], budget, seed, stop);
+        var (produced, finish) = await Generate(prompt, [shared.Length], budget, seed, stop, keep);
         if (finish == Finish.Cancelled) return null;
         var output = new ChatOutput(tokenizer, tools, [], null); var text = new StringBuilder();
         foreach (int t in produced) text.Append(output.Feed(t).Content);
         text.Append(output.Close());
         foreach (var c in output.Calls) text.Append($"\nProposed tool call: {c.Name}({c.Arguments})");
+        int[] context = [.. prompt, .. produced];
         bool complete = finish == Finish.Stop && text.Length > 0;
         if (!complete)
         {
@@ -109,14 +131,16 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
             int[] again = [.. prompt, .. produced, .. closing, .. Note(conclude), .. Begin(" to=user")];
             if (again.Length + more < maxContext)
             {
-                var (rest, end) = await Generate(again, [], more, seed, stop);
+                var (rest, end) = await Generate(again, [], more, seed, stop, keep);
                 if (end == Finish.Cancelled) return null;
+                context = [.. again, .. rest];
                 text.Append(text.Length > 0 ? "\n\n" : "").Append(tokenizer.Decode(rest.Where(t => t != tokenizer.EndTurn && t != tokenizer.End)));
             }
         }
         string all = text.ToString().Trim(), result = Last(all, "RESULT");
         if (Regex.IsMatch(result, @"^\W*(undetermined|unknown|unsure|undecided|not (?:found|determined|solved|proved|proven)|no result|n/a|)\W*$", RegexOptions.IgnoreCase)) result = "";
-        return new(all, result, Last(all, "VERDICT").ToUpperInvariant(), complete);
+        if (context[^1] != tokenizer.EndTurn) context = [.. context, tokenizer.EndTurn];
+        return new(all, result, complete, context);
     }
 
     /// <summary>Dernière ligne « NOM: valeur », sans mise en forme.</summary>
@@ -146,7 +170,7 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
     IReadOnlyList<(int, Picture)> images = []; Sampling sampling = new(); int maxContext;
 
     /// <summary>Jetons de conversation au plus pour qu'une équipe puisse travailler.</summary>
-    public static int Room(TeamOptions options, int context) => context - options.Budget - Reserve;
+    public static int Room(TeamOptions options, int context) => context - options.Budget - options.Rounds * (options.Budget / 4 + PostLength * Shown / 2 + 1000) - Reserve;
 
     /// <summary>Fait travailler l'équipe et renvoie le contexte de la réponse finale, sans l'ouverture du message de l'assistant.</summary>
     /// <param name="conversation">Conversation reçue, jusqu'au dernier message compris.</param>
@@ -160,9 +184,9 @@ sealed class Team(Scheduler scheduler, Tokenizer tokenizer, TeamOptions options,
         int[] plan = [.. conversation, .. Note($"""
 A team of {options.Agents} agents will handle the user's latest message. Do not answer it. Plan the work. Reply with exactly one MODE line, then the list.
 MODE: DIRECT if the message is trivial (greeting, simple fact, tiny edit). No list.
-MODE: SOLVE if there is one definite result to find (a value, a choice, a cause, a yes or no). List {Math.Min(options.Agents, 8)} genuinely different approaches to reach it, one numbered line each, under 25 words, without giving any answer.
+MODE: SOLVE if there is one definite result to find (a value, a choice, a cause, a yes or no), however long or multi-step the work. List {Math.Min(options.Agents, 8)} genuinely different approaches to reach it, one numbered line each, under 25 words, without giving any answer.
 MODE: OPEN if several good answers exist (design, advice, writing, code). List {Math.Min(options.Agents, 8)} genuinely different directions, one numbered line each, under 25 words.
-MODE: SPLIT if the work is large with separable parts (long document, broad research, several components). List 2 to {Math.Min(options.Agents, 16)} complementary parts covering everything, one numbered line each, under 40 words.
+MODE: SPLIT if the deliverable itself is large with separable parts (long document, broad research, several components), never for a single result. List 2 to {Math.Min(options.Agents, 16)} complementary parts covering everything, one numbered line each, under 40 words.
 """), .. Begin(" to=user")];
         var planned = tokenizer.Decode((await Generate(plan, [conversation.Length], 900, 0, cancel)).Tokens.Where(t => t != tokenizer.EndTurn && t != tokenizer.End));
         var lines = Regex.Matches(planned, @"^\s*\d+[.)]\s+(.+)$", RegexOptions.Multiline).Select(m => m.Groups[1].Value.Trim()).ToArray();
@@ -173,93 +197,108 @@ MODE: SPLIT if the work is large with separable parts (long document, broad rese
         const string rules = "Do not call tools; if one is needed, say which call you would make. Do not mention the team.";
         if (Mode == "split") return await Split();
 
-        // Premier tour, à l'aveugle.
-        int count = options.Agents; bool solve = Mode == "solve"; int[] board = conversation;
-        Say($"{count} agents travaillent séparément, {Math.Min(count, lines.Length)} approches.");
-        using var blind = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        var votes = new Dictionary<string, int>();
-        var answers = await Task.WhenAll(Enumerable.Range(0, count).Select(async i =>
-        {
-            var r = await Work(board, $"Handle the user's latest message on your own. Suggested approach: {lines[i % lines.Length]} Drop it if it does not fit. {rules}\n" + (solve
-                ? "In your final message give the decisive argument in at most 200 words, flag anything you did not check, and end with a line \"RESULT: \" followed by the bare result only, on that same line. Write \"RESULT: UNDETERMINED\" if you did not reach one."
-                : "In your final message give your best answer in at most 300 words: the substance, not an introduction, and what you are unsure of. End with a line \"RESULT: \" followed by a one-sentence summary."), options.Budget, i + 1, blind.Token);
-            if (r == null) return null;
-            Interlocked.Increment(ref agents);
-            Say($"Agent {i + 1}{(r.Complete ? "" : " (temps écoulé)")} : {Head(r.Result.Length > 0 ? r.Result : "pas de résultat", 200)}");
-            if (solve && r.Result.Length > 0)
-                lock (votes)
-                    if ((votes[Normal(r.Result)] = votes.GetValueOrDefault(Normal(r.Result)) + 1) == (int)Math.Ceiling(options.Quorum * count) && options.Quorum < 1) blind.Cancel();
-            return r;
-        }));
-        var first = answers.OfType<Reply>().ToArray();
-        if (first.Length < count) Say($"Accord suffisant : {count - first.Length} agents encore en cours arrêtés.");
-        int checkers = Math.Max(4, options.Agents / 2);
-        if (!solve) return await Open();
+        return Mode == "solve" ? await Solve() : await Open();
 
-        Blind.AddRange(first.Select(r => r.Result));
-        foreach (var r in first.Where(r => r.Result.Length > 0)) Add(r).Support++;
-        if (Candidates.Count == 0) { Say("Aucun résultat exploitable."); return conversation; }
-        for (int round = 0; round < options.Rounds && board.Length < Room(options, context); round++)
+        // Un seul fil décide de tout : il réagit à chaque agent qui rend la main.
+        async Task<int[]> Solve()
         {
-            Rank();
-            // Chaque proposition examinée l'est par au moins deux agents : l'un l'établit autrement, l'autre l'attaque.
-            var open = Candidates.OrderByDescending(c => c.Score).Take(checkers / 2).ToArray();
-            var fresh = open.Where(c => !c.Shown).OrderBy(c => c.Number).ToArray();
-            if (fresh.Length > 0) board = [.. board, .. Note("Results proposed so far, in no particular order. Any of them, or all, may be wrong.\n\n" + string.Join("\n\n", fresh.Select(c => $"[Proposal {c.Number}]\nResult: {Cut(c.Result, 300)}\nArgument: {Cut(c.Evidence, PostLength)}")))];
-            foreach (var c in fresh) c.Shown = true;
-            using var checking = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-            int agreed = 0;
-            var checks = await Task.WhenAll(Enumerable.Range(0, checkers).Select(async i =>
+            using var over = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            var members = new List<Member>(); var posts = new List<Post>(); var running = new Dictionary<Task<Reply?>, Member>();
+            int quorum = (int)Math.Ceiling(options.Quorum * options.Agents); int blindEnded = 0;
+            void Hire(int until)
             {
-                var c = open[i % open.Length]; bool hostile = i / open.Length % 2 == 1;
-                var r = await Work(board, $"Examine proposal {c.Number}. " + (hostile
-                    ? "Try to prove it wrong: look for a specific false step, a misread condition, or a counterexample. "
-                    : "Establish the result independently by a method different from its argument, then compare. ") +
-                    "Repeating its steps does not count as a check, and neither does its confident tone. Refute only for a specific error that you can name; confirm only what you verified yourself. " +
-                    $"{rules}\nIn at most 200 words, state what you checked and what it showed. End with two lines: \"VERDICT: CONFIRMED\", \"VERDICT: REFUTED\" or \"VERDICT: UNSURE\", then \"RESULT: \" followed by the bare result you now believe correct, on that same line.", options.Budget, 1000 * (round + 1) + i, checking.Token);
-                if (r == null) return null;
-                Interlocked.Increment(ref agents);
-                Say($"Vérification de « {Head(c.Result, 80)} » : {(r.Verdict.StartsWith("CONF") ? "confirmé" : r.Verdict.StartsWith("REF") ? "réfuté, proposé : " + Head(r.Result.Length > 0 ? r.Result : "rien", 80) : "incertain")}");
-                // Une seule proposition, confirmée par assez d'agents et réfutée par aucun : le tour peut s'arrêter.
-                int now = r.Verdict.StartsWith("CONF") ? Interlocked.Increment(ref agreed) : r.Verdict.StartsWith("REF") ? Interlocked.Add(ref agreed, -checkers) : 0;
-                if (open.Length == 1 && options.Quorum < 1 && now == Math.Max(3, (int)Math.Ceiling(options.Quorum * checkers))) checking.Cancel();
-                return new Check(c, r);
-            }));
-            var reviews = checks.OfType<Check>().ToArray();
-            foreach (var (target, r) in reviews)
-            {
-                var other = r.Result.Length == 0 ? null : Candidates.FirstOrDefault(c => Normal(c.Result) == Normal(r.Result));
-                if (r.Verdict.StartsWith("CONF") && (other == null || other == target)) target.Confirmed++;
-                else if (r.Verdict.StartsWith("REF") && other != target)
+                while (members.Count < until)
                 {
-                    target.Refuted++;
-                    if (other != null) other.Confirmed++;   // retrouvé par une vérification partie d'une autre proposition
-                    else if (r.Result.Length > 0) Add(r);   // nouveau : rien n'est acquis avant le tour suivant
+                    var m = new Member(members.Count + 1); members.Add(m); agents++;
+                    running[Work(conversation, $"Handle the user's latest message on your own. Suggested approach: {lines[(m.Number - 1) % lines.Length]} Drop it if it does not fit. {rules}\n{Ending}", options.Budget / 2, m.Number, over.Token, Partial, 600, true)] = m;
                 }
             }
-            board = [.. board, .. Note("Checks of these proposals by fresh agents:\n\n" + string.Join("\n\n", reviews.Where(r => r.Reply.Text.Length > 0).Select(r => $"[Check of proposal {r.Target.Number}]\n{Cut(r.Reply.Text, PostLength / 2)}")))];
-            Rank();
-            var top = Candidates.OrderByDescending(c => c.Score).Take(2).ToArray();
-            if (top[0].Confirmed > top[0].Refuted && (top.Length == 1 || top[0].Score - top[1].Score > 0.5)) break;
-        }
-        Rank();
-        var best = Candidates.MaxBy(c => c.Score)!;
-        Say($"Résultat retenu : {Head(best.Result, 200)} ({best.Support} agents sur {first.Length}, {best.Confirmed} confirmations, {best.Refuted} réfutations)");
-        return [.. board, .. Note($"Now answer the user's latest message yourself, completely and in the form they asked for. After the checks, the best supported result is: {Cut(best.Result, 1000)}\nBuild the answer on it and on the soundest arguments above. Depart from it only if you can name the specific step that is wrong. If real doubt remains, say so. Do not mention the team, the proposals or the checks.")];
+            try
+            {
+                Say($"{Scouts} éclaireurs travaillent séparément.");
+                Hire(Scouts);
+                while (running.Count > 0)
+                {
+                    var ended = await Task.WhenAny(running.Keys); running.Remove(ended, out var m);
+                    if (await ended is not { } r) continue;
+                    m!.Context = r.Context;
+                    string before = m.Position; bool changed = r.Result.Length > 0 && Normal(r.Result) != Normal(before);
+                    if (m.Searching)
+                    {
+                        m.Position = r.Result;
+                        if (m.Blind && r.Result.Length > 0) Candidate(r.Result).Support++;
+                        if (r.Result.Length > 0 || m.Turns < 0) { m.Searching = false; if (m.Blind) { Blind.Add(r.Result); blindEnded++; } m.Turns = 0; }
+                        posts.Add(new(m.Number, r.Text, r.Result));
+                        Say($"Agent {m.Number} : {(r.Result.Length > 0 ? Head(r.Result, 200) : "pas encore de résultat")}");
+                    }
+                    else
+                    {
+                        if (changed && Named(r.Text, before.Length > 0 ? "ERROR" : "CHECKED")) { m.Position = r.Result; Say($"Agent {m.Number} change d'avis : {(before.Length > 0 ? Head(before, 80) : "rien")} → {Head(r.Result, 80)}"); }
+                        else Say($"Agent {m.Number} maintient : {(before.Length > 0 ? Head(before, 80) : "pas de résultat")}");
+                        posts.Add(new(m.Number, r.Text, m.Position));
+                    }
 
-        Candidate Add(Reply r)
+                    if (members.Count == Scouts && members.Count < options.Agents)
+                    {
+                        var known = members.Where(x => x.Position.Length > 0).Select(x => Normal(x.Position)).Distinct().Count();
+                        if (known > 1 || r.Result.Length == 0) { Say($"Doute : équipe complète, {options.Agents} agents."); Hire(options.Agents); }
+                        else if (blindEnded == Scouts) { Say("Les éclaireurs sont d'accord."); break; }
+                    }
+                    else if (members.Where(x => x.Position.Length > 0).GroupBy(x => Normal(x.Position)).Any(g => g.Count() >= quorum)) { Say("Accord suffisant."); break; }
+
+                    foreach (var x in members.Where(x => x.Context.Length > 0 && !running.ContainsValue(x)))
+                    {
+                        var unread = posts.Skip(x.Read).Where(p => p.Author != x.Number).ToArray();
+                        string note;
+                        if (x.Searching) // bloqué à mi-budget : il reprend, avec ce que les autres ont trouvé
+                        {
+                            note = $"Continue your own work from where you stopped, without repeating it. {rules}\n{Ending}";
+                            x.Turns = -1; if (unread.Length > 0) { if (x.Blind) Blind.Add(""); x.Blind = false; }
+                        }
+                        else
+                        {
+                            if (x.Turns >= options.Rounds || !unread.Any(p => p.Result.Length > 0 && Normal(p.Result) != Normal(x.Position))) continue;
+                            x.Turns++; note = Debate;
+                        }
+                        x.Read = posts.Count;
+                        if (unread.Length > 0) note = Board(unread, x.Position) + "\n\n" + note;
+                        running[Work(x.Context, note, x.Searching ? options.Budget / 2 : options.Budget / 4, 100 * (posts.Count + 1) + x.Number, over.Token, Conclude, 700, true)] = x;
+                    }
+                }
+            }
+            finally { over.Cancel(); } // succès ou erreur : aucun agent ne continue seul
+            await Task.WhenAll(running.Keys);
+
+            foreach (var x in members.Where(x => x.Position.Length > 0)) Candidate(x.Position).Final++;
+            if (Candidates.Count == 0) { Say("Aucun résultat exploitable."); return conversation; }
+            // Les positions finales décident ; à égalité, les résultats trouvés sans voir les autres.
+            foreach (var c in Candidates) c.Score = (c.Final + 0.25 * c.Support) / members.Count;
+            var best = Candidates.MaxBy(c => c.Score)!;
+            Say($"Résultat retenu : {Head(best.Result, 200)} ({best.Final} agents sur {members.Count}, dont {best.Support} seuls)");
+            // Dernier message de chaque agent, dans la place disponible.
+            var last = posts.GroupBy(p => p.Author).Select(g => g.Last()).ToArray();
+            int length = Math.Min(2 * PostLength, Reserve / last.Length);
+            return [.. conversation, .. Note($"Work of different agents on this request, in no particular order:\n\n{string.Join("\n\n", last.Select(p => $"[Agent {p.Author}]\n{Cut(p.Text, length)}"))}\n\nNow answer the user's latest message yourself, completely and in the form they asked for. The best supported result is: {Cut(best.Result, 1000)}\nBuild the answer on it and on the soundest arguments above. Depart from it only if you can name the specific step that is wrong. If real doubt remains, say so. Do not mention the team or the agents.")];
+        }
+
+        Candidate Candidate(string result)
         {
-            var known = Candidates.FirstOrDefault(c => Normal(c.Result) == Normal(r.Result));
-            if (known == null) Candidates.Add(known = new() { Number = Candidates.Count + 1, Result = r.Result, Evidence = r.Text });
-            else if (r.Complete && r.Text.Length > known.Evidence.Length && !known.Shown) known.Evidence = r.Text;
+            var known = Candidates.FirstOrDefault(c => Normal(c.Result) == Normal(result));
+            if (known == null) Candidates.Add(known = new() { Result = result });
             return known;
         }
-        // Part des agents aveugles, plus solde des vérifications, amorti : une seule réfutation ne renverse pas une majorité.
-        void Rank() { foreach (var c in Candidates) c.Score = (double)c.Support / first.Length + (double)(c.Confirmed - c.Refuted) / (c.Confirmed + c.Refuted + 2); }
 
         // Pas de bonne réponse unique : on ne vote pas, on rassemble les meilleures idées et les critiques.
         async Task<int[]> Open()
         {
+            int[] board = conversation; int checkers = Math.Max(4, options.Agents / 2);
+            Say($"{options.Agents} agents travaillent séparément, {Math.Min(options.Agents, lines.Length)} approches.");
+            var first = await Task.WhenAll(Enumerable.Range(0, options.Agents).Select(async i =>
+            {
+                var r = await Work(board, $"Handle the user's latest message on your own. Suggested approach: {lines[i % lines.Length]} Drop it if it does not fit. {rules}\nIn your final message give your best answer in at most 300 words: the substance, not an introduction, and what you are unsure of. End with a line \"RESULT: \" followed by a one-sentence summary.", options.Budget, i + 1, cancel);
+                Interlocked.Increment(ref agents); Say($"Agent {i + 1} : {Head(r!.Result.Length > 0 ? r.Result : "terminé", 200)}");
+                return r;
+            }));
             var shown = first.Where(r => r.Text.Length > 0).Take(checkers).ToArray();
             if (shown.Length == 0) return conversation;
             board = [.. board, .. Note("Independent answers by different agents who did not see each other:\n\n" + string.Join("\n\n", shown.Select((r, i) => $"[Answer {i + 1}]\n{Cut(r.Text, 2 * PostLength)}")))];
@@ -305,6 +344,6 @@ MODE: SPLIT if the work is large with separable parts (long document, broad rese
     public JsonObject Summary() => new()
     {
         ["mode"] = Mode, ["agents"] = Agents, ["generated_tokens"] = Tokens, ["blind_results"] = new JsonArray(Blind.Select(b => (JsonNode)b).ToArray()),
-        ["candidates"] = new JsonArray(Candidates.OrderByDescending(c => c.Score).Select(c => (JsonNode)new JsonObject { ["result"] = c.Result, ["support"] = c.Support, ["confirmed"] = c.Confirmed, ["refuted"] = c.Refuted, ["score"] = Math.Round(c.Score, 3) }).ToArray()),
+        ["candidates"] = new JsonArray(Candidates.OrderByDescending(c => c.Score).Select(c => (JsonNode)new JsonObject { ["result"] = c.Result, ["support"] = c.Support, ["final"] = c.Final, ["score"] = Math.Round(c.Score, 3) }).ToArray()),
     };
 }

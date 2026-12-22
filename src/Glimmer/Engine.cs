@@ -32,7 +32,7 @@ public sealed record EngineOptions
 {
     /// <summary>Conversations simultanées et positions maximum par conversation.</summary>
     public int Slots { get; init; } = 128;
-    public int MaxContext { get; init; } = 131072;
+    public int MaxContext { get; init; } = 262144;
     /// <summary>Mémoire laissée libre sur la carte (Mio).</summary>
     public int MarginMb { get; init; } = 400;
     /// <summary>Limite le cache d'attention (Mio) ; 0 = toute la mémoire restante.</summary>
