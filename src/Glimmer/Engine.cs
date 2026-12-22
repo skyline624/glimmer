@@ -22,7 +22,8 @@ public sealed class Snapshot
 /// <summary>Entrée quantifiée des produits matriciels (voir Layout).</summary>
 public readonly record struct Activations(nint X, nint Scales, nint Ratios, nint Sums);
 
-public readonly record struct Step(Sequence Sequence, int Token, bool Logits);
+/// <summary>Embedding : vecteur d'entrée d'un jeton d'image, qui remplace celui de Token.</summary>
+public readonly record struct Step(Sequence Sequence, int Token, bool Logits, ReadOnlyMemory<float> Embedding = default);
 
 /// <summary>Meilleurs candidats d'une position, triés par logit décroissant ; LogSum normalise en log-probabilités.</summary>
 public sealed record Candidates(int[] Tokens, float[] Logits, float LogSum);
@@ -39,6 +40,9 @@ public sealed record EngineOptions
     /// <summary>Fichier du brouillon spéculatif, et conversations qui peuvent l'utiliser en même temps.</summary>
     public string? DraftPath { get; init; }
     public int DraftSlots { get; init; } = 16;
+    /// <summary>Fichier de l'encodeur d'image, et jetons au plus par image.</summary>
+    public string? VisionPath { get; init; }
+    public int ImageTokens { get; init; } = 4096;
 }
 
 /// <summary>Modèle Muse-Glimmer complet sur une carte. Forward calcule un lot de jetons appartenant à des conversations
@@ -72,6 +76,7 @@ public sealed unsafe class Engine : IDisposable
     public int FreeUnits => freeUnits.Count;
     public int Vocabulary => vocab;
     public Drafter? Drafter { get; }
+    public Vision? Vision { get; }
     internal int HeadPitch => headPitch;
     internal Activations Inputs => new(x, xs, ratios, sums);
     internal nint Outputs => y;
@@ -139,6 +144,7 @@ public sealed unsafe class Engine : IDisposable
         Gpu.Upload<float>(angles, Rotations(options.MaxContext, file.Number("muse-glimmer.rope.freq_base_swa")));
 
         if (options.DraftPath != null) Drafter = new(this, options.DraftPath, options.DraftSlots);
+        if (options.VisionPath != null) Vision = new(Gpu, options.VisionPath, options.ImageTokens);
         long cache = Gpu.FreeBytes - ((long)options.MarginMb << 20);
         if (options.CacheMb > 0) cache = Math.Min(cache, (long)options.CacheMb << 20);
         int units = (int)(cache / Layout.UnitBytes);
@@ -294,13 +300,13 @@ public sealed unsafe class Engine : IDisposable
 
     void Embed(ReadOnlySpan<Step> steps)
     {
-        var tokens = new int[steps.Length];
-        for (int i = 0; i < tokens.Length; i++) tokens[i] = (uint)steps[i].Token < (uint)vocab ? steps[i].Token : throw new ArgumentOutOfRangeException(nameof(steps), "Jeton hors vocabulaire.");
+        var tokens = new int[steps.Length]; var images = new ReadOnlyMemory<float>[steps.Length];
+        for (int i = 0; i < tokens.Length; i++) tokens[i] = !(images[i] = steps[i].Embedding).IsEmpty || (uint)steps[i].Token < (uint)vocab ? steps[i].Token : throw new ArgumentOutOfRangeException(nameof(steps), "Jeton hors vocabulaire.");
         float eps = file.Number("muse-glimmer.attention.layer_norm_rms_epsilon");
         void One(int i)
         {
             var row = new Span<float>((float*)hostH + (long)i * Width, Width);
-            Embedding(tokens[i], row);
+            if (images[i].IsEmpty) Embedding(tokens[i], row); else images[i].Span.CopyTo(row);
             double sum = 0;
             foreach (float v in row) sum += v * v;
             float scale = (float)(1 / Math.Sqrt(sum / Width + eps));

@@ -45,7 +45,7 @@ public sealed partial class Tokenizer
             if (ids.TryGetValue(left, out int l) && ids.TryGetValue(right, out int r) && ids.TryGetValue(left + right, out int m)) merges.TryAdd((l, r), (i, m));
         }
         Begin = Special("<|begin_of_text|>"); End = Special("<|end_of_text|>"); Start = Special("<|start|>"); Message = Special("<|message|>");
-        EndMessage = Special("<|eom|>"); EndTurn = Special("<|eot|>");
+        EndMessage = Special("<|eom|>"); EndTurn = Special("<|eot|>"); ImageStart = Special("<|image_start|>"); ImageEnd = Special("<|image_end|>");
     }
 
     public int Begin { get; }
@@ -54,6 +54,8 @@ public sealed partial class Tokenizer
     public int Message { get; }
     public int EndMessage { get; }
     public int EndTurn { get; }
+    public int ImageStart { get; }
+    public int ImageEnd { get; }
     public int Special(string name) => ids.TryGetValue(name, out int id) ? id : throw new InvalidDataException($"Jeton spécial absent : {name}");
 
     public void Encode(string text, List<int> output) { foreach (var m in Words().EnumerateMatches(text)) output.AddRange(Word(text.Substring(m.Index, m.Length))); }

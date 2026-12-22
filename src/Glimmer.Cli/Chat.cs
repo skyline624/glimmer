@@ -7,12 +7,14 @@ using Glimmer;
 
 sealed class BadRequest(string message) : Exception(message);
 
-/// <summary>Gabarit de conversation de Muse (équivalent du chat_template du modèle, sans les images).</summary>
-sealed class ChatPrompt(Tokenizer tokenizer)
+/// <summary>Gabarit de conversation de Muse (équivalent du chat_template du modèle).</summary>
+/// <param name="imageTokens">Jetons au plus par image ; 0 : images refusées.</param>
+sealed class ChatPrompt(Tokenizer tokenizer, int imageTokens = 0)
 {
     readonly List<int> tokens = [];
     readonly StringBuilder text = new();
     public List<int> Checkpoints { get; } = [];
+    public List<(int Start, Picture Picture)> Images { get; } = [];
 
     void Flush() { if (text.Length > 0) { tokenizer.Encode(text.ToString(), tokens); text.Clear(); } }
     void Special(int id) { Flush(); tokens.Add(id); }
@@ -45,10 +47,32 @@ sealed class ChatPrompt(Tokenizer tokenizer)
         JsonArray parts => string.Concat(parts.Select(p => (string?)p?["type"] switch
         {
             "text" or "input_text" or "output_text" => Esc((string?)p!["text"] ?? ""),
-            var type => throw new BadRequest($"Contenu de type « {type} » non pris en charge (texte seulement)."),
+            var type => throw new BadRequest($"Contenu de type « {type} » non pris en charge à cet endroit."),
         })),
         _ => throw new BadRequest("Champ content invalide."),
     };
+
+    /// <summary>Ajoute un contenu qui peut comporter des images (utilisateur, résultat d'outil).</summary>
+    void Append(JsonNode? content)
+    {
+        if (content is not JsonArray parts) { text.Append(Content(content)); return; }
+        foreach (var part in parts)
+        {
+            if ((string?)part?["type"] is not ("image_url" or "input_image")) { text.Append(Content(new JsonArray(part?.DeepClone()))); continue; }
+            if (imageTokens == 0) throw new BadRequest("Ce serveur est lancé sans encodeur d'image.");
+            var source = part!["image_url"];
+            string url = (string?)(source is JsonObject o ? o["url"] : source) ?? throw new BadRequest("Image sans image_url.");
+            int comma = url.IndexOf(',');
+            // Le serveur ne va rien chercher sur le réseau : une adresse fournie par un client pourrait viser un service interne.
+            if (!url.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || comma < 0 || !url[..comma].EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+                throw new BadRequest("Image attendue sous la forme data:image/...;base64,... (les adresses http ne sont pas téléchargées).");
+            var picture = global::Images.Decode(Convert.FromBase64String(url[(comma + 1)..]), imageTokens);
+            Special(tokenizer.ImageStart);
+            Images.Add((tokens.Count, picture)); tokens.AddRange(picture.Tokens());
+            Special(tokenizer.ImageEnd);
+            Checkpoints.Add(tokens.Count); // d'autres questions sur la même image repartiront d'ici
+        }
+    }
 
     static string Tools(JsonArray tools)
     {
@@ -153,11 +177,11 @@ You can only invoke one tool call in a single message. To invoke multiple tools 
             switch (role)
             {
                 case "system" or "developer" or "user":
-                    Open(role); text.Append(Content(m["content"])); Special(tokenizer.EndTurn);
+                    Open(role); Append(m["content"]); Special(tokenizer.EndTurn);
                     break;
                 case "tool":
                     string name = (string?)m["name"] ?? calls.GetValueOrDefault((string?)m["tool_call_id"] ?? "") ?? throw new BadRequest("Message tool sans nom ni tool_call_id connu.");
-                    Open("tool " + Header(name)); text.Append($"<tool_output name=\"{Attribute(name)}\">\n{Content(m["content"])}\n</tool_output>"); Special(tokenizer.EndTurn);
+                    Open("tool " + Header(name)); text.Append($"<tool_output name=\"{Attribute(name)}\">\n"); Append(m["content"]); text.Append("\n</tool_output>"); Special(tokenizer.EndTurn);
                     break;
                 case "assistant":
                     string? reasoning = (string?)m["reasoning_content"] ?? (string?)m["reasoning"];

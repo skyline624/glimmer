@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Glimmer;
 
-public enum GgufType { F32 = 0, F16 = 1, Q4K = 12, BF16 = 30 }
+public enum GgufType { F32 = 0, F16 = 1, Q4_1 = 3, Q8_0 = 8, Q4K = 12, BF16 = 30 }
 public sealed record GgufTensor(string Name, long[] Shape, GgufType Type, long Offset)
 {
     public int Columns => (int)Shape[0];
@@ -61,7 +61,7 @@ public sealed unsafe class Gguf : IDisposable
     public byte* Pointer(GgufTensor t)
     {
         long n = 1; foreach (long d in t.Shape) n *= d;
-        long bytes = t.Type switch { GgufType.F32 => n * 4, GgufType.F16 or GgufType.BF16 => n * 2, GgufType.Q4K => n / 256 * 144, _ => throw new NotSupportedException($"{t.Name} : type {t.Type}") };
+        long bytes = t.Type switch { GgufType.F32 => n * 4, GgufType.F16 or GgufType.BF16 => n * 2, GgufType.Q4K => n / 256 * 144, GgufType.Q4_1 => n / 32 * 20, GgufType.Q8_0 => n / 32 * 34, _ => throw new NotSupportedException($"{t.Name} : type {t.Type}") };
         if (t.Offset < 0 || t.Offset + bytes > length) throw new InvalidDataException($"{t.Name} dépasse la fin du fichier.");
         return data + t.Offset;
     }

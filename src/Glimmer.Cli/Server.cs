@@ -29,7 +29,7 @@ static class Server
         {
             var s = scheduler.Stats;
             return Results.Text($"glimmer_active_requests {s.Active}\nglimmer_waiting_requests {s.Waiting}\nglimmer_cache_units_free {s.FreeUnits}\nglimmer_cache_units_total {s.TotalUnits}\nglimmer_prefix_snapshots {s.Snapshots}\n" +
-                $"glimmer_prompt_tokens_total {s.PromptTokens}\nglimmer_cached_tokens_total {s.CachedTokens}\nglimmer_generated_tokens_total {s.GeneratedTokens}\nglimmer_passes_total {s.Passes}\nglimmer_preemptions_total {s.Preemptions}\nglimmer_drafted_tokens_total {s.Drafted}\nglimmer_accepted_draft_tokens_total {s.Accepted}\n" +
+                $"glimmer_prompt_tokens_total {s.PromptTokens}\nglimmer_cached_tokens_total {s.CachedTokens}\nglimmer_generated_tokens_total {s.GeneratedTokens}\nglimmer_passes_total {s.Passes}\nglimmer_preemptions_total {s.Preemptions}\nglimmer_drafted_tokens_total {s.Drafted}\nglimmer_accepted_draft_tokens_total {s.Accepted}\nglimmer_encoded_images_total {s.Images}\n" +
                 FormattableString.Invariant($"glimmer_busy_seconds_total {s.BusySeconds:F3}\n"));
         });
         app.MapPost("/tokenize", async (HttpContext http) =>
@@ -53,7 +53,7 @@ static class Server
                 stream = (bool?)body["stream"] ?? false; usage = (bool?)body["stream_options"]?["include_usage"] ?? false;
                 if (((int?)body["n"] ?? 1) != 1) throw new BadRequest("n > 1 non pris en charge : envoyer plusieurs requêtes.");
                 string[] stops = body["stop"] switch { JsonArray a => a.Select(s => (string)s!).ToArray(), JsonValue v => [v.GetValue<string>()], _ => [] };
-                int[] checkpoints = [];
+                int[] checkpoints = []; IReadOnlyList<(int, Picture)> images = [];
                 if (chat)
                 {
                     var tools = body["tools"] as JsonArray; string? forced = null;
@@ -63,9 +63,9 @@ static class Server
                     var format = body["response_format"];
                     var schema = (string?)format?["type"] == "json_schema" ? format!["json_schema"]?["schema"] : null;
                     string effort = (string?)body["reasoning_effort"] ?? (string?)body["chat_template_kwargs"]?["reasoning_effort"] ?? "medium";
-                    var template = new ChatPrompt(tokenizer);
+                    var template = new ChatPrompt(tokenizer, engine.Vision?.MaxTokens ?? 0);
                     prompt = template.Build(body["messages"] as JsonArray ?? throw new BadRequest("messages manquant."), tools, effort, schema, forced, DateTime.Today);
-                    checkpoints = [.. template.Checkpoints];
+                    checkpoints = [.. template.Checkpoints]; images = template.Images;
                     output = new(tokenizer, tools, stops, forced);
                 }
                 else
@@ -82,7 +82,7 @@ static class Server
                 int top = chat ? ((bool?)body["logprobs"] ?? false ? (int?)body["top_logprobs"] ?? 0 : 0) : 0;
                 request = new()
                 {
-                    Prompt = prompt, Checkpoints = checkpoints,
+                    Prompt = prompt, Images = images, Checkpoints = checkpoints,
                     MaxTokens = Math.Max(1, (int?)body["max_completion_tokens"] ?? (int?)body["max_tokens"] ?? int.MaxValue), TopLogprobs = Math.Clamp(top, 0, 20),
                     Sampling = new((float?)body["temperature"] ?? 1, (float?)body["top_p"] ?? 0.95f, (int?)body["top_k"] ?? 64, (float?)body["min_p"] ?? 0, (float?)body["presence_penalty"] ?? 0, (float?)body["frequency_penalty"] ?? 0, (int?)body["seed"]),
                     StopTokens = ignore ? [] : [tokenizer.EndTurn, tokenizer.End], Cancel = http.RequestAborted,

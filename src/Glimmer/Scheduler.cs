@@ -13,6 +13,8 @@ public enum Finish { None, Stop, Length, Cancelled, Error }
 public sealed class Request
 {
     public required int[] Prompt { get; init; }
+    /// <summary>Images de l'invite, par position : elles y occupent les jetons de Picture.Tokens.</summary>
+    public IReadOnlyList<(int Start, Picture Picture)> Images { get; init; } = [];
     /// <summary>Longueurs du préfixe à garder en mémoire (fin des consignes système, etc.).</summary>
     public int[] Checkpoints { get; init; } = [];
     public int MaxTokens { get; init; } = int.MaxValue;
@@ -35,9 +37,24 @@ public sealed class Request
     internal Sequence? Sequence;
     internal Random Random = Random.Shared;
     internal Dictionary<int, int> Counts = [];
+
+    /// <summary>Position de la première image pas encore encodée à partir de `from` ; tout ce qui précède peut être calculé.</summary>
+    internal int Ready(int from)
+    {
+        foreach (var (start, picture) in Images) if (start + picture.Count > from && picture.Embeddings == null) return start;
+        return int.MaxValue;
+    }
+
+    internal ReadOnlyMemory<float> Embedding(int position)
+    {
+        if (Tokens[position] >= 0) return default;
+        foreach (var (start, picture) in Images)
+            if (position >= start && position < start + picture.Count) return picture.Embeddings.AsMemory((position - start) * Engine.Width, Engine.Width);
+        throw new InvalidOperationException("Jeton d'image sans image.");
+    }
 }
 
-public sealed record SchedulerStats(int Active, int Waiting, int FreeUnits, int TotalUnits, int Snapshots, long PromptTokens, long CachedTokens, long GeneratedTokens, long Passes, long Preemptions, long Drafted, long Accepted, double BusySeconds);
+public sealed record SchedulerStats(int Active, int Waiting, int FreeUnits, int TotalUnits, int Snapshots, long PromptTokens, long CachedTokens, long GeneratedTokens, long Passes, long Preemptions, long Drafted, long Accepted, long Images, double BusySeconds);
 
 /// <summary>Regroupement continu : à chaque passe, un jeton par conversation en génération, complété par des morceaux
 /// d'invites. Les préfixes calculés sont gardés tant que la mémoire le permet.</summary>
@@ -50,10 +67,11 @@ public sealed class Scheduler : IDisposable
     readonly BlockingCollection<Request> incoming = [];
     readonly LinkedList<Request> waiting = new();
     readonly List<Request> active = [];
+    readonly Queue<Picture> pictures = new();
     readonly Dictionary<(int, ulong), Entry> entries = [];
     readonly Thread thread;
     volatile bool stopping;
-    long tick, prompts, cached, generated, passes, preemptions, busy, drafted, accepted;
+    long tick, prompts, cached, generated, passes, preemptions, busy, drafted, accepted, images;
 
     /// <param name="engine">Moteur, utilisé ensuite par le seul fil de l'ordonnanceur.</param>
     /// <param name="mixedBatch">Jetons par passe quand des conversations génèrent déjà : plus grand = invites plus
@@ -67,13 +85,18 @@ public sealed class Scheduler : IDisposable
     }
 
     public SchedulerStats Stats => new(active.Count, waiting.Count + incoming.Count, engine.FreeUnits, engine.TotalUnits, entries.Count, Volatile.Read(ref prompts), Volatile.Read(ref cached),
-        Volatile.Read(ref generated), Volatile.Read(ref passes), Volatile.Read(ref preemptions), Volatile.Read(ref drafted), Volatile.Read(ref accepted), Stopwatch.GetElapsedTime(0, Volatile.Read(ref busy)).TotalSeconds);
+        Volatile.Read(ref generated), Volatile.Read(ref passes), Volatile.Read(ref preemptions), Volatile.Read(ref drafted), Volatile.Read(ref accepted), Volatile.Read(ref images), Stopwatch.GetElapsedTime(0, Volatile.Read(ref busy)).TotalSeconds);
     public Exception? Failure { get; private set; }
 
     public void Submit(Request r)
     {
         if (r.Prompt.Length == 0) throw new ArgumentException("Invite vide.");
         if (r.Prompt.Length >= engine.Options.MaxContext) throw new ArgumentException($"Invite de {r.Prompt.Length} jetons, au-delà du contexte maximal ({engine.Options.MaxContext}).");
+        foreach (var (start, picture) in r.Images)
+        {
+            if (engine.Vision == null) throw new ArgumentException("Ce serveur est lancé sans encodeur d'image.");
+            if (picture.Count > engine.Vision.MaxTokens || start < 0 || start + picture.Count >= r.Prompt.Length) throw new ArgumentException("Image hors limites.");
+        }
         if (Failure != null || stopping) throw new InvalidOperationException("Moteur arrêté.");
         r.Tokens.AddRange(r.Prompt);
         if (r.Sampling.Seed is int seed) r.Random = new(seed);
@@ -131,6 +154,8 @@ public sealed class Scheduler : IDisposable
             r.Pending = missing;
             if (r.Produced == 0) { r.CachedTokens = have; r.WaitMs = Stopwatch.GetElapsedTime(r.Arrival).TotalMilliseconds; Interlocked.Add(ref cached, have); Interlocked.Add(ref prompts, r.Prompt.Length); }
             active.Add(r);
+            // Une image déjà couverte par le préfixe réutilisé n'a pas besoin d'être encodée.
+            foreach (var (start, picture) in r.Images) if (start + picture.Count > have && picture.Embeddings == null && !pictures.Contains(picture)) pictures.Enqueue(picture);
             node = next;
         }
     }
@@ -192,6 +217,7 @@ public sealed class Scheduler : IDisposable
             waiting.AddFirst(victim); Interlocked.Increment(ref preemptions);
         }
         steps.Clear(); outputs.Clear();
+        See();
         var ideas = Speculate();
         int generating = 0, results0 = 0;
         foreach (var r in active)
@@ -210,12 +236,15 @@ public sealed class Scheduler : IDisposable
             if (r.Pending <= 1) continue;
             int from = r.Tokens.Count - r.Pending, count = Math.Min(budget - steps.Count, r.Pending);
             if (count <= 0) break;
+            count = Math.Min(count, r.Ready(from) - from);
+            if (count <= 0) continue; // son image n'est pas encore encodée
             foreach (int c in r.Checkpoints) if (c > from && c < from + count) { count = c - from; break; }
             bool last = count == r.Pending;
-            for (int i = 0; i < count; i++) steps.Add(new(r.Sequence!, r.Tokens[from + i], last && i == count - 1));
+            for (int i = 0; i < count; i++) steps.Add(new(r.Sequence!, r.Tokens[from + i], last && i == count - 1, r.Embedding(from + i)));
             if (last) outputs.Add((r, results0++, [])); else r.Pending -= count;
             if (Array.IndexOf(r.Checkpoints, from + count) >= 0) ready.Add(r);
         }
+        if (steps.Count == 0) return;
         var results = engine.Forward(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(steps));
         foreach (var r in ready) Keep(r);
         foreach (var (r, first, next) in outputs)
@@ -233,6 +262,27 @@ public sealed class Scheduler : IDisposable
         }
         Interlocked.Increment(ref passes);
         Interlocked.Add(ref busy, Stopwatch.GetTimestamp() - start);
+    }
+
+    /// <summary>Avance l'encodage des images. Si des conversations génèrent, quelques couches par passe (environ 50 ms) ;
+    /// sinon, d'une traite. Les images en attente sont encodées ensemble tant qu'elles tiennent dans un lot.</summary>
+    void See()
+    {
+        if (engine.Vision is not { } vision) return;
+        if (!vision.Busy)
+        {
+            // Les demandes interrompues n'ont plus besoin de leurs images.
+            var wanted = active.SelectMany(r => r.Images).Select(i => i.Picture).ToHashSet();
+            var batch = new List<Picture>(); int patches = 0;
+            while (pictures.TryPeek(out var p))
+            {
+                if (wanted.Contains(p)) { if (patches + p.Patches > vision.Capacity) break; batch.Add(p); patches += p.Patches; }
+                pictures.Dequeue();
+            }
+            if (batch.Count == 0) return;
+            vision.Begin([.. batch]); Interlocked.Add(ref images, batch.Count);
+        }
+        vision.Advance(active.Any(r => r.Pending == 1) ? Math.Max(1, (int)Math.Round(24000.0 / vision.Patches)) : vision.Layers);
     }
 
     /// <summary>Propose des jetons pour les conversations en génération. La taille du bloc suit la charge (mesures :

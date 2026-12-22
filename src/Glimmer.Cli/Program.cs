@@ -33,18 +33,22 @@ switch (args.FirstOrDefault())
     case "depth":
         using (var engine = Load()) Bench.Depth(engine, int.Parse(Option("--context", "130048")));
         return 0;
+    case "vision": return Images.Check(Encoder(), Option("--images", ".cache/images"), args.Contains("--thorough"));
     case "peak": Peak.Run(); return 0;
     case "micro":
         int[] List(string name, string missing) => Option(name, missing).Split(',').Select(int.Parse).ToArray();
         Micro.Run(List("--tokens", "1,8,32,128,512"), List("--widths", "6656,19968,4096"), List("--warps", "4,8,16"), List("--tiles", "8,16,32,64"), List("--stacks", "1,2"), double.Parse(Option("--seconds", "2")));
         return 0;
-    default: Console.Error.WriteLine("Usage : glimmer serve|load|check|bench|tune|micro|peak|reference [--model F] [--reference F]"); return 2;
+    default: Console.Error.WriteLine("Usage : glimmer serve|load|check|bench|tune|micro|peak|reference|vision [--model F] [--reference F]"); return 2;
 }
+
+string Encoder() => Option("--vision", Path.Combine(Path.GetDirectoryName(model)!, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"));
 
 Engine Load()
 {
     var clock = Stopwatch.StartNew();
-    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")), CacheMb = int.Parse(Option("--cache-mb", "0")), DraftPath = args.Contains("--no-draft") ? null : Option("--draft", Path.Combine(Path.GetDirectoryName(model)!, "dflash-" + Path.GetFileName(model))), DraftSlots = int.Parse(Option("--draft-slots", "16")) });
+    var engine = new Engine(model, 0, new() { Slots = int.Parse(Option("--slots", "128")), MaxContext = int.Parse(Option("--max-context", "131072")), MarginMb = int.Parse(Option("--margin", "400")), CacheMb = int.Parse(Option("--cache-mb", "0")), DraftPath = args.Contains("--no-draft") ? null : Option("--draft", Path.Combine(Path.GetDirectoryName(model)!, "dflash-" + Path.GetFileName(model))), DraftSlots = int.Parse(Option("--draft-slots", "16")),
+        VisionPath = args[0] != "serve" || args.Contains("--no-vision") ? null : Encoder(), ImageTokens = int.Parse(Option("--image-tokens", "4096")) });
     Console.WriteLine($"chargement {clock.Elapsed.TotalSeconds:F1} s, cache {engine.TotalUnits} unités ({(long)engine.TotalUnits * Layout.UnitBytes >> 20} Mio)");
     return engine;
 }

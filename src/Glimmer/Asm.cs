@@ -2,7 +2,8 @@ using System.Text;
 
 namespace Glimmer;
 
-public sealed record KernelSource(string Name, string Ptx, int Threads);
+/// <summary>Registers : registres par fil au plus ; moins de registres = plus de blocs simultanés par processeur.</summary>
+public sealed record KernelSource(string Name, string Ptx, int Threads, int Registers = 255);
 
 /// <summary>Assembleur PTX minimal : registres nommés à la volée, une méthode par type de résultat.</summary>
 public sealed class Asm(string name, int threads)

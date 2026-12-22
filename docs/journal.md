@@ -47,6 +47,38 @@ de jetons.
 - **Ordonnanceur.** Regroupement continu, préfixes partagés sans copie (seules les pages incomplètes sont copiées), attente d'un préfixe déjà en
   cours de calcul, éviction puis préemption quand la mémoire manque (215 préemptions testées sans échec).
 
+## Images (22 décembre 2026)
+
+Encodeur officiel (ViT de 50 couches, 1,8 milliard de paramètres, GGUF Q4_1/Q8_0) entièrement sur la carte : `Vision.cs`, `VisionKernels.cs`.
+Seuls l'ouverture du fichier, le redimensionnement (Lanczos identique à Pillow) et la mise en ordre des pixels passent par le processeur.
+
+- Produits FP16 (`mma.m16n8k16`), poids décompressés dans le noyau. Attention avec softmax au fil de l'eau, fenêtres de 32×32 patchs.
+- Les jetons d'image sont des nombres négatifs tirés du contenu : le partage de préfixe marche sans code particulier, et une image déjà
+  dans le cache n'est pas encodée de nouveau. Un point de reprise suit chaque image.
+- L'encodage avance de quelques couches par passe quand des conversations génèrent. Plusieurs images se calculent dans le même lot.
+
+| Image | Jetons | Encodage (carte chaude) |
+|---|---|---|
+| 448×448 | 256 | 110 à 125 ms |
+| 896×896 | 1 024 | 375 ms |
+| 1920×1080 | 2 691 | 1,05 s |
+| 4000×3000 | 4 015 | 1,75 s |
+
+Même charge que llama.cpp (invite avec image, 60 jetons produits, 1 024 jetons au plus par image) : 0,76 s contre 2,3 s pour une image de
+554 jetons d'invite ; 28 demandes ensemble : 15,4 s contre 33,4 s (llama.cpp avec 8 emplacements, sans brouillon ; Glimmer avec brouillon).
+
+**Exactitude** (`./run.sh vision`) : un calcul FP32 indépendant sur le processeur (`Exact.cs`) sert d'arbitre. Erreur relative de Glimmer 0,018 et
+0,059 sur deux images, celle de llama.cpp 0,49 et 0,39. Cause probable, non démontrée : llama.cpp arrondit les activations en INT8 pour les
+poids quantifiés. Les écarts se concentrent sur quelques jetons, la médiane des cosinus est ≥ 0,999 dans tous les cas. Il ne faut donc pas
+prendre llama.cpp comme vérité pour l'encodeur. `--thorough` recalcule aussi les images de plus de 500 patchs (plusieurs minutes).
+
+Charge : 32 images différentes portant chacune un code, avec 4 générations en cours : 32/32 codes lus, deux tirages ; 31/32 avec un cache de
+330 Mio et 19 préemptions, le dernier étant un refus du modèle (« CAPTCHA »). Pendant ce temps l'écart entre jetons des générations passe
+de 34 à 150 ms (95 %). 12 clients coupés pendant l'encodage : serveur revenu à 0 demande.
+
+Réglages : demander à la mémoire la tranche suivante avant de calculer la courante (−10 %), limiter à 128 registres pour loger deux blocs par
+processeur (−10 %) ; à 96, les débordements multiplient le temps par 2,7. La carte est alors à sa limite de 250 W, puis de température.
+
 ## Ce que les mesures ont appris
 
 - **La carte est limitée en puissance puis en température.** 1 000 MHz environ à 32 requêtes, 890 MHz à 128. Le même noyau passe de 1 900 à
@@ -60,7 +92,7 @@ de jetons.
 
 ## Suite possible
 
-1. Images : l'encodeur `mmproj` est téléchargé, rien n'est écrit.
+1. Vidéo : même encodeur, deux images par patch temporel et regroupement 2×2, non écrit.
 2. Grammaire JSON pour `response_format` et les outils.
 3. Passe du brouillon (4 ms, dont environ 1,5 de lecture de poids) : fusionner ses petits noyaux.
 4. Préremplissage au-delà de 60 000 jetons (1 500 puis 980 jetons/s) : partager les lectures du cache entre jetons voisins.

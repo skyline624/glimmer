@@ -104,7 +104,7 @@ public sealed unsafe class Gpu
         {
             // Journal d'erreurs, sa taille, puis limite de registres : un bloc doit tenir dans les 65 536 registres d'un SM.
             int* options = stackalloc int[] { 5, 6, 0 };
-            void** values = stackalloc void*[] { l, (void*)log.Length, (void*)Math.Min(255, 65536 / source.Threads) };
+            void** values = stackalloc void*[] { l, (void*)log.Length, (void*)Math.Min(source.Registers, 65536 / source.Threads) };
             int status = Cuda.cuModuleLoadDataEx(out module, t, 3, options, values);
             if (status != 0)
                 throw new InvalidOperationException($"PTX refusé ({source.Name}, {status}) : {Marshal.PtrToStringUTF8((nint)l)}\n" +
