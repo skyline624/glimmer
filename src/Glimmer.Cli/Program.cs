@@ -21,6 +21,9 @@ switch (args.FirstOrDefault())
         foreach (int agents in Option("--agents", "1,8,32").Split(',').Select(int.Parse))
             await global::Load.Run(Option("--url", "http://127.0.0.1:8130"), agents, int.Parse(Option("--turns", "3")), int.Parse(Option("--shared", "3000")), int.Parse(Option("--history", "5000")), int.Parse(Option("--added", "500")), int.Parse(Option("--output", "300")));
         return 0;
+    case "team": // seul, vote et équipe sur des problèmes à réponse vérifiable
+        await Exam.Run(Option("--url", "http://127.0.0.1:8130"), Option("--tasks", ".cache/tasks/aime2026.json"), int.Parse(Option("--agents", "16")), int.Parse(Option("--rounds", "2")), int.Parse(Option("--budget", "8192")), int.Parse(Option("--skip", "0")), int.Parse(Option("--count", "1000")), args.Contains("--solo"));
+        return 0;
     case "tokens": // compare le découpage de texte à celui de llama-server
         return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "/mnt/donnees/llama.cpp"));
     case "tune":

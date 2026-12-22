@@ -8,6 +8,9 @@ static class Server
 {
     readonly record struct Piece(string Reasoning, string Content, Produced? Token, Finish Finish, string? Error);
 
+    /// <summary>Nom de modèle qui active l'équipe d'agents, pour les clients qui ne peuvent pas ajouter de champ.</summary>
+    const string TeamSuffix = "-swarm";
+
     public static void Run(Engine engine, string address, string name, int mixedBatch)
     {
         var tokenizer = new Tokenizer(engine.File);
@@ -23,7 +26,7 @@ static class Server
         app.MapGet("/v1/models", () => Answer(new JsonObject
         {
             ["object"] = "list",
-            ["data"] = new JsonArray(new JsonObject { ["id"] = name, ["object"] = "model", ["created"] = started, ["owned_by"] = "glimmer", ["max_model_len"] = engine.Options.MaxContext }),
+            ["data"] = new JsonArray(new[] { name, name + TeamSuffix }.Select(id => (JsonNode)new JsonObject { ["id"] = id, ["object"] = "model", ["created"] = started, ["owned_by"] = "glimmer", ["max_model_len"] = engine.Options.MaxContext }).ToArray()),
         }));
         app.MapGet("/metrics", () =>
         {
@@ -44,8 +47,9 @@ static class Server
 
         async Task Generate(HttpContext http, bool chat)
         {
-            JsonObject body; Request request; ChatOutput? output = null; int[] prompt; bool stream, usage;
-            var channel = Channel.CreateUnbounded<Piece>(new() { SingleReader = true, SingleWriter = true });
+            var aborted = http.RequestAborted;
+            JsonObject body; Request request; Team? team = null; ChatOutput? output = null; int[] prompt; bool stream, usage;
+            var channel = Channel.CreateUnbounded<Piece>(new() { SingleReader = true, SingleWriter = false });
             var plain = System.Text.Encoding.UTF8.GetDecoder();
             try
             {
@@ -80,12 +84,12 @@ static class Server
                 }
                 bool ignore = (bool?)body["ignore_eos"] ?? false;
                 int top = chat ? ((bool?)body["logprobs"] ?? false ? (int?)body["top_logprobs"] ?? 0 : 0) : 0;
-                request = new()
+                Request Make(int[] tokens, int[] points) => new()
                 {
-                    Prompt = prompt, Images = images, Checkpoints = checkpoints,
+                    Prompt = tokens, Images = images, Checkpoints = points,
                     MaxTokens = Math.Max(1, (int?)body["max_completion_tokens"] ?? (int?)body["max_tokens"] ?? int.MaxValue), TopLogprobs = Math.Clamp(top, 0, 20),
                     Sampling = new((float?)body["temperature"] ?? 1, (float?)body["top_p"] ?? 0.95f, (int?)body["top_k"] ?? 64, (float?)body["min_p"] ?? 0, (float?)body["presence_penalty"] ?? 0, (float?)body["frequency_penalty"] ?? 0, (int?)body["seed"]),
-                    StopTokens = ignore ? [] : [tokenizer.EndTurn, tokenizer.End], Cancel = http.RequestAborted,
+                    StopTokens = ignore ? [] : [tokenizer.EndTurn, tokenizer.End], Cancel = aborted,
                     OnToken = p =>
                     {
                         string reasoning = "", content;
@@ -96,7 +100,30 @@ static class Server
                     },
                     OnEnd = (finish, error) => { channel.Writer.TryWrite(new("", output?.Close() ?? "", null, finish, error)); channel.Writer.Complete(); },
                 };
-                scheduler.Submit(request);
+                request = Make(prompt, checkpoints);
+                var swarm = TeamOptions.Parse(body["swarm"], ((string?)body["model"])?.EndsWith(TeamSuffix, StringComparison.Ordinal) == true);
+                if (swarm == null) scheduler.Submit(request);
+                else
+                {
+                    if (!chat) throw new BadRequest("swarm : disponible sur /v1/chat/completions seulement.");
+                    int start = checkpoints[^1]; int[] opening = prompt[start..];
+                    team = new(scheduler, tokenizer, swarm, body["tools"] as JsonArray, text => channel.Writer.TryWrite(new(text, "", null, Finish.None, null)), aborted);
+                    if (start > Team.Room(swarm, engine.Options.MaxContext)) throw new BadRequest($"swarm : conversation de {start} jetons, {Team.Room(swarm, engine.Options.MaxContext)} au plus avec ce budget.");
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            int[] context = await team.Run(prompt[..start], images, request.Sampling, engine.Options.MaxContext);
+                            request = Make([.. context, .. opening], [context.Length]);
+                            aborted.ThrowIfCancellationRequested();
+                            scheduler.Submit(request);
+                        }
+                        catch (Exception e)
+                        {
+                            channel.Writer.TryWrite(new("", "", null, e is OperationCanceledException ? Finish.Cancelled : Finish.Error, e.Message)); channel.Writer.Complete();
+                        }
+                    });
+                }
             }
             catch (Exception e) when (e is BadRequest or System.Text.Json.JsonException or ArgumentException or FormatException or InvalidOperationException)
             {
@@ -111,8 +138,8 @@ static class Server
             JsonObject Frame(string type, JsonNode choices) => new() { ["id"] = id, ["object"] = type, ["created"] = created, ["model"] = name, ["choices"] = choices };
             JsonObject Usage() => new()
             {
-                ["prompt_tokens"] = prompt.Length, ["completion_tokens"] = produced, ["total_tokens"] = prompt.Length + produced,
-                ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = request.CachedTokens },
+                ["prompt_tokens"] = prompt.Length, ["completion_tokens"] = produced + (team?.Tokens ?? 0), ["total_tokens"] = prompt.Length + produced + (team?.Tokens ?? 0),
+                ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = Math.Min(request.CachedTokens, prompt.Length) },
             };
             static string Reason(Finish f, bool tools) => tools ? "tool_calls" : f == Finish.Length ? "length" : "stop";
             JsonObject Log(Produced p) => new()
@@ -148,7 +175,9 @@ static class Server
                         if (p.Finish != Finish.None)
                         {
                             string reason = Reason(p.Finish, output?.Calls.Count > 0);
-                            await Send(Frame(type, new JsonArray(chat ? new JsonObject { ["index"] = 0, ["delta"] = new JsonObject(), ["finish_reason"] = reason } : new JsonObject { ["index"] = 0, ["text"] = "", ["finish_reason"] = reason })));
+                            var last = Frame(type, new JsonArray(chat ? new JsonObject { ["index"] = 0, ["delta"] = new JsonObject(), ["finish_reason"] = reason } : new JsonObject { ["index"] = 0, ["text"] = "", ["finish_reason"] = reason }));
+                            if (team != null) last["swarm"] = team.Summary();
+                            await Send(last);
                         }
                         // Un seul envoi réseau par rafale de jetons disponibles.
                         if (!channel.Reader.TryPeek(out _)) await http.Response.Body.FlushAsync();
@@ -183,6 +212,7 @@ static class Server
             }
             else answer["text"] = text.ToString();
             var full = Frame(kind, new JsonArray(answer)); full["usage"] = Usage();
+            if (team != null) full["swarm"] = team.Summary();
             full["timings"] = new JsonObject { ["wait_ms"] = request.WaitMs, ["first_token_ms"] = request.FirstTokenMs };
             await http.Response.WriteAsync(full.ToJsonString(Json.Relaxed));
         }

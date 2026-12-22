@@ -20,6 +20,8 @@ public sealed class Request
     public int MaxTokens { get; init; } = int.MaxValue;
     public Sampling Sampling { get; init; } = new();
     public int TopLogprobs { get; init; }
+    /// <summary>Demande sans suite prévue : son état final n'est gardé que si elle a été coupée par MaxTokens.</summary>
+    public bool Transient { get; init; }
     public HashSet<int> StopTokens { get; init; } = [];
     public required Func<Produced, bool> OnToken { get; init; }
     public required Action<Finish, string?> OnEnd { get; init; }
@@ -319,7 +321,7 @@ public sealed class Scheduler : IDisposable
     void End(Request r, Finish finish, string? error = null)
     {
         active.Remove(r);
-        Keep(r); // la suite de la conversation repartira d'ici
+        if (!r.Transient || finish == Finish.Length) Keep(r); // la suite de la conversation repartira d'ici
         engine.Release(r.Sequence!);
         r.Sequence = null;
         r.OnEnd(finish, error);
