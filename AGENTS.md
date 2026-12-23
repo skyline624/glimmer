@@ -1,6 +1,6 @@
 # Règles du dépôt
 
-Lire README.md puis docs/journal.md. Documentation en français. Code, tests, outils et noyaux en C# uniquement.
+Lire README.md puis docs/journal.md. Documentation en français, sauf README.md (vitrine publique, en anglais). Code, tests, outils et noyaux en C# uniquement.
 Une décision de l'utilisateur prime sur la documentation.
 
 - Toute commande GPU passe par `run.sh` ou `flock /tmp/flash-gpu.lock`, avec un délai maximal. Ne jamais modifier fréquences,

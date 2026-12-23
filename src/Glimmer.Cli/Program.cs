@@ -2,12 +2,12 @@ using System.Diagnostics;
 using Glimmer;
 
 string Option(string name, string missing) { int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : missing; }
-string model = Option("--model", "/mnt/donnees/modeles/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+string model = Option("--model", Environment.GetEnvironmentVariable("GLIMMER_MODEL") ?? "models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
 
 string reference = Option("--reference", ".cache/reference.json");
 switch (args.FirstOrDefault())
 {
-    case "reference": await Reference.Create(Option("--url", "http://127.0.0.1:8130"), Option("--sources", "/mnt/donnees/llama.cpp/docs"), reference); return 0;
+    case "reference": await Reference.Create(Option("--url", "http://127.0.0.1:8130"), Option("--sources", "../llama.cpp/docs"), reference); return 0;
     case "check":
         using (var engine = Load()) return Reference.Compare(engine, reference, int.Parse(Option("--chunk", "512"))) ? 0 : 1;
     case "bench":
@@ -25,7 +25,7 @@ switch (args.FirstOrDefault())
         await Exam.Run(Option("--url", "http://127.0.0.1:8130"), Option("--tasks", ".cache/tasks/aime2026.json"), int.Parse(Option("--agents", "8")), int.Parse(Option("--rounds", "3")), int.Parse(Option("--budget", "32768")), int.Parse(Option("--skip", "0")), int.Parse(Option("--count", "1000")), args.Contains("--solo"), int.Parse(Option("--parallel", "8")));
         return 0;
     case "tokens": // compare le découpage de texte à celui de llama-server
-        return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "/mnt/donnees/llama.cpp"));
+        return await Reference.CompareTokens(model, Option("--url", "http://127.0.0.1:8131"), Option("--sources", "../llama.cpp"));
     case "tune":
         using (var engine = Load()) Bench.Tune(engine, Option("--requests", "8,16,32,64,512").Split(',').Select(int.Parse).ToArray(), double.Parse(Option("--seconds", "1")));
         return 0;

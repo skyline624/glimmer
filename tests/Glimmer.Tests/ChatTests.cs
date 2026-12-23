@@ -5,7 +5,7 @@ namespace Glimmer.Tests;
 
 public sealed class ChatTests
 {
-    const string Model = "/mnt/donnees/modeles/muse-glimmer-1.5-30b-gguf/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+    static readonly string? Model = Environment.GetEnvironmentVariable("GLIMMER_MODEL"); // sans lui, ces tests ne vérifient rien
     static readonly Lazy<Tokenizer?> Shared = new(() => File.Exists(Model) ? new Tokenizer(new Gguf(Model)) : null);
 
     static List<int> Script(Tokenizer t, params (string To, string Body, bool Last)[] messages)
